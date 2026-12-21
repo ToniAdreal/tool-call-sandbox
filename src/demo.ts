@@ -69,6 +69,27 @@ async function main(): Promise<void> {
     );
   }
 
+  // A runaway agent loop: every call is individually legal, so only
+  // the session budget stops it. The fourth call is denied before its
+  // handler runs, and the snapshot shows exactly what was spent.
+  console.log("\nSession budget (agent loop hits the wall):");
+  sandbox.openSession("demo-loop", { maxCalls: 3, maxOutputBytes: 64, maxCostUnits: 3 });
+  for (let i = 1; i <= 4; i += 1) {
+    const result = await sandbox.execute(
+      "calculator",
+      { expression: `${i} + ${i}` },
+      { sessionId: "demo-loop" },
+    );
+    const shown =
+      result.output !== undefined
+        ? JSON.stringify(result.output)
+        : `${result.errorCode} (${result.budgetDimension}): ${result.errorMessage}`;
+    console.log(
+      `#${result.auditSeq} calculator [demo-loop] -> ${result.decision} ${shown}` +
+        ` | remaining calls=${result.budget?.remainingCalls} bytes=${result.budget?.remainingOutputBytes} cost=${result.budget?.remainingCostUnits}`,
+    );
+  }
+
   console.log("\nAudit trail (NDJSON):");
   console.log(sandbox.auditNdjson());
 }

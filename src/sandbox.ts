@@ -7,9 +7,11 @@ import { validate, type Schema, type ValidationIssue } from "./validate.js";
  * Every execution passes the same gates, in order:
  *   1. allowlist  — only registered tool names may run at all
  *   2. validation — arguments must satisfy the tool's schema
- *   3. concurrency — a hard cap on simultaneous executions
- *   4. timeout    — a per-call deadline, propagated via AbortSignal
- *   5. output cap — serialized output is truncated to a byte budget
+ *   3. budget     — session quotas (calls / delivered bytes / cost units)
+ *                   are checked and reserved before anything executes
+ *   4. concurrency — a hard cap on simultaneous executions
+ *   5. timeout    — a per-call deadline, propagated via AbortSignal
+ *   6. output cap — serialized output is truncated to a byte budget
  *
  * Every call, allowed or not, produces an audit entry. The audit log
  * stores a SHA-256 hash of the canonicalized arguments, never the
@@ -24,6 +26,8 @@ export type Decision = "allow" | "deny" | "timeout" | "error";
 export interface ToolContext {
   signal: AbortSignal;
   tool: string;
+  /** Session the call belongs to, when executed inside one. */
+  sessionId?: string;
 }
 
 export type ToolHandler = (args: Record<string, unknown>, ctx: ToolContext) => Promise<unknown> | unknown;
@@ -36,7 +40,60 @@ export interface ToolDefinition {
   timeoutMs?: number;
   /** Per-tool output byte cap override. */
   maxOutputBytes?: number;
+  /**
+   * Declared cost of one execution in session-budget cost units.
+   * Defaults to 1 when omitted; 0 marks a free tool. This is a
+   * declarative estimate for budgeting, not real billing.
+   */
+  costUnits?: number;
   handler: ToolHandler;
+}
+
+/** Which session-budget dimension a denial was charged to. */
+export type BudgetDimension = "calls" | "outputBytes" | "costUnits";
+
+/**
+ * Per-session quotas. At least one dimension must be set. A call that
+ * lands exactly on a limit is allowed; the next call over it is denied
+ * before its handler runs.
+ */
+export interface SessionBudget {
+  /** Maximum number of executed calls in the session. */
+  maxCalls?: number;
+  /**
+   * Maximum cumulative delivered output bytes in the session. Enforced
+   * as a hard cap: a call's effective output cap is tightened to the
+   * remaining allowance, so cumulative delivered bytes never exceed it.
+   */
+  maxOutputBytes?: number;
+  /** Maximum cumulative cost units (sum of tool `costUnits`). */
+  maxCostUnits?: number;
+}
+
+/** Point-in-time session usage and remaining quota. */
+export interface BudgetSnapshot {
+  sessionId: string;
+  usedCalls: number;
+  usedOutputBytes: number;
+  usedCostUnits: number;
+  remainingCalls?: number;
+  remainingOutputBytes?: number;
+  remainingCostUnits?: number;
+}
+
+/** Budget accounting recorded on an audit entry for session calls. */
+export interface BudgetAudit {
+  chargedCalls: number;
+  chargedOutputBytes: number;
+  chargedCostUnits: number;
+  usedCalls: number;
+  usedOutputBytes: number;
+  usedCostUnits: number;
+  remainingCalls?: number;
+  remainingOutputBytes?: number;
+  remainingCostUnits?: number;
+  /** Set when this entry is a BUDGET_EXHAUSTED denial. */
+  exhaustedDimension?: BudgetDimension;
 }
 
 export interface SandboxOptions {
@@ -46,11 +103,15 @@ export interface SandboxOptions {
   auditCapacity?: number;
   /** Injectable clock (milliseconds since epoch) for deterministic tests. */
   now?: () => number;
+  /** Budget applied by `openSession` when no explicit budget is given. */
+  sessionBudget?: SessionBudget;
 }
 
 export interface ExecuteOptions {
   timeoutMs?: number;
   maxOutputBytes?: number;
+  /** Run inside a session opened with `openSession`; quotas apply. */
+  sessionId?: string;
 }
 
 export interface AuditEntry {
@@ -63,6 +124,10 @@ export interface AuditEntry {
   truncated: boolean;
   outputBytes: number;
   errorCode?: string;
+  /** Present when the call ran inside a session. */
+  sessionId?: string;
+  /** Budget charges and post-call quota snapshot for session calls. */
+  budget?: BudgetAudit;
 }
 
 export interface ExecutionResult {
@@ -79,6 +144,12 @@ export interface ExecutionResult {
   validationIssues?: ValidationIssue[];
   durationMs: number;
   auditSeq: number;
+  /** Present when the call ran inside a session. */
+  sessionId?: string;
+  /** Post-call budget snapshot for session calls. */
+  budget?: BudgetSnapshot;
+  /** Which dimension ran out, when errorCode is BUDGET_EXHAUSTED. */
+  budgetDimension?: BudgetDimension;
 }
 
 export class ToolError extends Error {
@@ -116,8 +187,58 @@ export function hashArgs(args: unknown): string {
 
 const TIMEOUT_MARKER = Symbol("sandbox-timeout");
 
+/** Tolerance so fractional cost units do not drift over a limit on float error. */
+const COST_EPSILON = 1e-9;
+
+interface SessionState {
+  budget: SessionBudget;
+  usedCalls: number;
+  usedOutputBytes: number;
+  usedCostUnits: number;
+  /** Bytes reserved by in-flight calls; settled to actual delivered bytes on completion. */
+  reservedOutputBytes: number;
+}
+
+function validateSessionBudget(budget: SessionBudget): SessionBudget {
+  if (budget === null || typeof budget !== "object" || Array.isArray(budget)) {
+    throw new ToolError("INVALID_BUDGET", "session budget must be an object");
+  }
+  const allowed = new Set(["maxCalls", "maxOutputBytes", "maxCostUnits"]);
+  for (const key of Object.keys(budget)) {
+    if (!allowed.has(key)) {
+      throw new ToolError("INVALID_BUDGET", `unknown session budget field "${key}"`);
+    }
+  }
+  const { maxCalls, maxOutputBytes, maxCostUnits } = budget;
+  if (maxCalls === undefined && maxOutputBytes === undefined && maxCostUnits === undefined) {
+    throw new ToolError("INVALID_BUDGET", "session budget must set at least one limit");
+  }
+  if (maxCalls !== undefined && (!Number.isInteger(maxCalls) || maxCalls < 0)) {
+    throw new ToolError("INVALID_BUDGET", "maxCalls must be a non-negative integer");
+  }
+  if (maxOutputBytes !== undefined && (!Number.isInteger(maxOutputBytes) || maxOutputBytes < 0)) {
+    throw new ToolError("INVALID_BUDGET", "maxOutputBytes must be a non-negative integer");
+  }
+  if (maxCostUnits !== undefined && (!Number.isFinite(maxCostUnits) || maxCostUnits < 0)) {
+    throw new ToolError("INVALID_BUDGET", "maxCostUnits must be a finite non-negative number");
+  }
+  return {
+    ...(maxCalls !== undefined ? { maxCalls } : {}),
+    ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
+    ...(maxCostUnits !== undefined ? { maxCostUnits } : {}),
+  };
+}
+
+function validateSessionId(sessionId: unknown): string {
+  if (typeof sessionId !== "string" || sessionId.length === 0) {
+    throw new ToolError("INVALID_SESSION", "sessionId must be a non-empty string");
+  }
+  return sessionId;
+}
+
 export class ToolCallSandbox {
   private readonly tools = new Map<string, ToolDefinition>();
+  private readonly sessions = new Map<string, SessionState>();
   private readonly audit: AuditEntry[] = [];
   private seq = 0;
   private active = 0;
@@ -127,6 +248,7 @@ export class ToolCallSandbox {
   private readonly maxConcurrent: number;
   private readonly auditCapacity: number;
   private readonly now: () => number;
+  private readonly defaultSessionBudget?: SessionBudget;
 
   constructor(options: SandboxOptions = {}) {
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 5_000;
@@ -134,24 +256,131 @@ export class ToolCallSandbox {
     this.maxConcurrent = options.maxConcurrent ?? 4;
     this.auditCapacity = options.auditCapacity ?? 1_000;
     this.now = options.now ?? Date.now;
+    if (options.sessionBudget !== undefined) {
+      this.defaultSessionBudget = validateSessionBudget(options.sessionBudget);
+    }
     if (this.maxConcurrent < 1) throw new ToolError("INVALID_OPTION", "maxConcurrent must be >= 1");
     if (this.auditCapacity < 1) throw new ToolError("INVALID_OPTION", "auditCapacity must be >= 1");
   }
 
   register(tool: ToolDefinition): void {
     if (!tool.name) throw new ToolError("INVALID_TOOL", "tool name must be non-empty");
+    if (
+      tool.costUnits !== undefined &&
+      (!Number.isFinite(tool.costUnits) || tool.costUnits < 0)
+    ) {
+      throw new ToolError("INVALID_TOOL", "costUnits must be a finite non-negative number");
+    }
     if (this.tools.has(tool.name)) {
       throw new ToolError("DUPLICATE_TOOL", `tool "${tool.name}" is already registered`);
     }
     this.tools.set(tool.name, tool);
   }
 
-  listTools(): Array<{ name: string; description: string; inputSchema: Schema }> {
-    return [...this.tools.values()].map(({ name, description, inputSchema }) => ({
+  listTools(): Array<{ name: string; description: string; inputSchema: Schema; costUnits: number }> {
+    return [...this.tools.values()].map(({ name, description, inputSchema, costUnits }) => ({
       name,
       description,
       inputSchema,
+      costUnits: costUnits ?? 1,
     }));
+  }
+
+  /**
+   * Open a budgeted session. Sessions are fully isolated: usage in one
+   * never counts against another. Throws SESSION_EXISTS when the id is
+   * already open; use `resetSession` to zero an existing session.
+   */
+  openSession(sessionId: string, budget?: SessionBudget): BudgetSnapshot {
+    const id = validateSessionId(sessionId);
+    if (this.sessions.has(id)) {
+      throw new ToolError("SESSION_EXISTS", `session "${id}" is already open`);
+    }
+    const effective = budget ?? this.defaultSessionBudget;
+    if (effective === undefined) {
+      throw new ToolError(
+        "INVALID_BUDGET",
+        `session "${id}" needs a budget (none given and no default sessionBudget configured)`,
+      );
+    }
+    const state: SessionState = {
+      budget: validateSessionBudget(effective),
+      usedCalls: 0,
+      usedOutputBytes: 0,
+      usedCostUnits: 0,
+      reservedOutputBytes: 0,
+    };
+    this.sessions.set(id, state);
+    return this.snapshotOf(id, state);
+  }
+
+  /** Current usage and remaining quota, or undefined for an unknown session. */
+  budgetSnapshot(sessionId: string): BudgetSnapshot | undefined {
+    const state = this.sessions.get(sessionId);
+    return state === undefined ? undefined : this.snapshotOf(sessionId, state);
+  }
+
+  /**
+   * Zero a session's usage counters, keeping its limits. Historical
+   * audit entries are not rewritten; the reset starts a new accounting
+   * epoch whose snapshots restart from zero. Reset between calls:
+   * in-flight calls settle their charges into the new epoch.
+   */
+  resetSession(sessionId: string): BudgetSnapshot {
+    const id = validateSessionId(sessionId);
+    const state = this.sessions.get(id);
+    if (state === undefined) {
+      throw new ToolError("SESSION_NOT_FOUND", `session "${id}" is not open`);
+    }
+    state.usedCalls = 0;
+    state.usedOutputBytes = 0;
+    state.usedCostUnits = 0;
+    return this.snapshotOf(id, state);
+  }
+
+  private snapshotOf(sessionId: string, state: SessionState): BudgetSnapshot {
+    const { budget } = state;
+    return {
+      sessionId,
+      usedCalls: state.usedCalls,
+      usedOutputBytes: state.usedOutputBytes,
+      usedCostUnits: state.usedCostUnits,
+      ...(budget.maxCalls !== undefined
+        ? { remainingCalls: Math.max(0, budget.maxCalls - state.usedCalls) }
+        : {}),
+      ...(budget.maxOutputBytes !== undefined
+        ? { remainingOutputBytes: Math.max(0, budget.maxOutputBytes - state.usedOutputBytes) }
+        : {}),
+      ...(budget.maxCostUnits !== undefined
+        ? { remainingCostUnits: Math.max(0, budget.maxCostUnits - state.usedCostUnits) }
+        : {}),
+    };
+  }
+
+  private budgetAuditOf(
+    state: SessionState,
+    charged: { calls: number; outputBytes: number; costUnits: number },
+    exhaustedDimension?: BudgetDimension,
+  ): BudgetAudit {
+    const { budget } = state;
+    return {
+      chargedCalls: charged.calls,
+      chargedOutputBytes: charged.outputBytes,
+      chargedCostUnits: charged.costUnits,
+      usedCalls: state.usedCalls,
+      usedOutputBytes: state.usedOutputBytes,
+      usedCostUnits: state.usedCostUnits,
+      ...(budget.maxCalls !== undefined
+        ? { remainingCalls: Math.max(0, budget.maxCalls - state.usedCalls) }
+        : {}),
+      ...(budget.maxOutputBytes !== undefined
+        ? { remainingOutputBytes: Math.max(0, budget.maxOutputBytes - state.usedOutputBytes) }
+        : {}),
+      ...(budget.maxCostUnits !== undefined
+        ? { remainingCostUnits: Math.max(0, budget.maxCostUnits - state.usedCostUnits) }
+        : {}),
+      ...(exhaustedDimension !== undefined ? { exhaustedDimension } : {}),
+    };
   }
 
   get activeCount(): number {
@@ -159,7 +388,10 @@ export class ToolCallSandbox {
   }
 
   auditLog(): AuditEntry[] {
-    return this.audit.map((entry) => ({ ...entry }));
+    return this.audit.map((entry) => ({
+      ...entry,
+      ...(entry.budget !== undefined ? { budget: { ...entry.budget } } : {}),
+    }));
   }
 
   auditNdjson(): string {
@@ -182,7 +414,16 @@ export class ToolCallSandbox {
     startedAt: number,
     tool: string,
     args: unknown,
-    partial: Omit<ExecutionResult, "tool" | "durationMs" | "auditSeq">,
+    partial: Omit<
+      ExecutionResult,
+      "tool" | "durationMs" | "auditSeq" | "sessionId" | "budget" | "budgetDimension"
+    >,
+    budgetCtx?: {
+      sessionId: string;
+      state?: SessionState;
+      charged?: { calls: number; outputBytes: number; costUnits: number };
+      exhaustedDimension?: BudgetDimension;
+    },
   ): ExecutionResult {
     const durationMs = Math.max(0, this.now() - startedAt);
     const entry = this.record({
@@ -193,62 +434,211 @@ export class ToolCallSandbox {
       truncated: partial.truncated,
       outputBytes: partial.outputBytes,
       ...(partial.errorCode !== undefined ? { errorCode: partial.errorCode } : {}),
+      ...(budgetCtx !== undefined ? { sessionId: budgetCtx.sessionId } : {}),
+      ...(budgetCtx?.state !== undefined
+        ? {
+            budget: this.budgetAuditOf(
+              budgetCtx.state,
+              budgetCtx.charged ?? { calls: 0, outputBytes: 0, costUnits: 0 },
+              budgetCtx.exhaustedDimension,
+            ),
+          }
+        : {}),
     });
-    return { ...partial, tool, durationMs, auditSeq: entry.seq };
+    return {
+      ...partial,
+      tool,
+      durationMs,
+      auditSeq: entry.seq,
+      ...(budgetCtx !== undefined ? { sessionId: budgetCtx.sessionId } : {}),
+      ...(budgetCtx?.state !== undefined
+        ? { budget: this.snapshotOf(budgetCtx.sessionId, budgetCtx.state) }
+        : {}),
+      ...(budgetCtx?.exhaustedDimension !== undefined
+        ? { budgetDimension: budgetCtx.exhaustedDimension }
+        : {}),
+    };
   }
 
   async execute(name: string, args: unknown, options: ExecuteOptions = {}): Promise<ExecutionResult> {
     const startedAt = this.now();
+    const sessionId = options.sessionId;
+    const sessionState =
+      sessionId !== undefined ? this.sessions.get(sessionId) : undefined;
+    // Budget context for calls that never execute: snapshot unchanged, no charges.
+    const zeroCtx =
+      sessionId !== undefined
+        ? { sessionId, ...(sessionState !== undefined ? { state: sessionState } : {}) }
+        : undefined;
 
     // Gate 1: allowlist. Unregistered names never reach a handler.
     const allowed = this.tools.has(name);
     if (!allowed) {
-      return this.finish(startedAt, name, args, {
-        ok: false,
-        decision: "deny",
-        truncated: false,
-        outputBytes: 0,
-        errorCode: "TOOL_NOT_ALLOWED",
-        errorMessage: `tool "${name}" is not registered`,
-      });
+      return this.finish(
+        startedAt,
+        name,
+        args,
+        {
+          ok: false,
+          decision: "deny",
+          truncated: false,
+          outputBytes: 0,
+          errorCode: "TOOL_NOT_ALLOWED",
+          errorMessage: `tool "${name}" is not registered`,
+        },
+        zeroCtx,
+      );
     }
     const tool = this.tools.get(name) as ToolDefinition;
 
     // Gate 2: argument validation against the tool's schema.
     const issues = validate(args, tool.inputSchema);
     if (issues.length > 0) {
-      return this.finish(startedAt, name, args, {
-        ok: false,
-        decision: "deny",
-        truncated: false,
-        outputBytes: 0,
-        errorCode: "INVALID_ARGUMENTS",
-        errorMessage: `arguments failed validation (${issues.length} issue${issues.length === 1 ? "" : "s"})`,
-        validationIssues: issues,
-      });
+      return this.finish(
+        startedAt,
+        name,
+        args,
+        {
+          ok: false,
+          decision: "deny",
+          truncated: false,
+          outputBytes: 0,
+          errorCode: "INVALID_ARGUMENTS",
+          errorMessage: `arguments failed validation (${issues.length} issue${issues.length === 1 ? "" : "s"})`,
+          validationIssues: issues,
+        },
+        zeroCtx,
+      );
     }
 
-    // Gate 3: concurrency cap. Excess calls are denied, not queued,
+    // Gate 3: session budget. Checked before execution, never after:
+    // an over-budget call is denied by dimension and its handler does
+    // not run. Calls and cost are known up front; bytes are enforced
+    // against settled plus reserved bytes, with the reservation below
+    // tightening this call's output cap to the remaining allowance.
+    if (sessionId !== undefined && sessionState === undefined) {
+      return this.finish(
+        startedAt,
+        name,
+        args,
+        {
+          ok: false,
+          decision: "deny",
+          truncated: false,
+          outputBytes: 0,
+          errorCode: "SESSION_NOT_FOUND",
+          errorMessage: `session "${sessionId}" is not open`,
+        },
+        { sessionId },
+      );
+    }
+    const costUnits = tool.costUnits ?? 1;
+    if (sessionState !== undefined && sessionId !== undefined) {
+      const budget = sessionState.budget;
+      let exhausted: BudgetDimension | undefined;
+      let exhaustedMessage = "";
+      if (budget.maxCalls !== undefined && sessionState.usedCalls + 1 > budget.maxCalls) {
+        exhausted = "calls";
+        exhaustedMessage = `session "${sessionId}" call budget exhausted (${sessionState.usedCalls}/${budget.maxCalls} calls used)`;
+      } else if (
+        budget.maxCostUnits !== undefined &&
+        sessionState.usedCostUnits + costUnits > budget.maxCostUnits + COST_EPSILON
+      ) {
+        exhausted = "costUnits";
+        exhaustedMessage = `session "${sessionId}" cost budget exhausted (${sessionState.usedCostUnits} + ${costUnits} would exceed ${budget.maxCostUnits} cost units)`;
+      } else if (
+        budget.maxOutputBytes !== undefined &&
+        sessionState.usedOutputBytes + sessionState.reservedOutputBytes >= budget.maxOutputBytes
+      ) {
+        exhausted = "outputBytes";
+        exhaustedMessage = `session "${sessionId}" output byte budget exhausted (${sessionState.usedOutputBytes}/${budget.maxOutputBytes} bytes used)`;
+      }
+      if (exhausted !== undefined) {
+        return this.finish(
+          startedAt,
+          name,
+          args,
+          {
+            ok: false,
+            decision: "deny",
+            truncated: false,
+            outputBytes: 0,
+            errorCode: "BUDGET_EXHAUSTED",
+            errorMessage: exhaustedMessage,
+          },
+          { sessionId, state: sessionState, exhaustedDimension: exhausted },
+        );
+      }
+    }
+
+    // Gate 4: concurrency cap. Excess calls are denied, not queued,
     // so a burst cannot build up unbounded pending work.
     if (this.active >= this.maxConcurrent) {
-      return this.finish(startedAt, name, args, {
-        ok: false,
-        decision: "deny",
-        truncated: false,
-        outputBytes: 0,
-        errorCode: "CONCURRENCY_LIMIT",
-        errorMessage: `concurrency limit of ${this.maxConcurrent} reached`,
-      });
+      return this.finish(
+        startedAt,
+        name,
+        args,
+        {
+          ok: false,
+          decision: "deny",
+          truncated: false,
+          outputBytes: 0,
+          errorCode: "CONCURRENCY_LIMIT",
+          errorMessage: `concurrency limit of ${this.maxConcurrent} reached`,
+        },
+        zeroCtx,
+      );
     }
 
     const timeoutMs = options.timeoutMs ?? tool.timeoutMs ?? this.defaultTimeoutMs;
     const maxOutputBytes = options.maxOutputBytes ?? tool.maxOutputBytes ?? this.defaultMaxOutputBytes;
     const controller = new AbortController();
 
+    // Reserve budget synchronously with the concurrency slot, before
+    // any await, so concurrent calls cannot both pass the same quota.
+    // Calls and cost are charged now (the handler is about to run);
+    // bytes are reserved at the remaining allowance and settled to the
+    // actual delivered byte count when the call completes.
+    let effectiveMaxOutputBytes = maxOutputBytes;
+    let byteReservation = 0;
+    let bytesSettled = false;
+    if (sessionState !== undefined) {
+      sessionState.usedCalls += 1;
+      sessionState.usedCostUnits += costUnits;
+      if (sessionState.budget.maxOutputBytes !== undefined) {
+        const remaining =
+          sessionState.budget.maxOutputBytes -
+          sessionState.usedOutputBytes -
+          sessionState.reservedOutputBytes;
+        byteReservation = Math.min(maxOutputBytes, Math.max(0, remaining));
+        sessionState.reservedOutputBytes += byteReservation;
+        effectiveMaxOutputBytes = byteReservation;
+      }
+    }
+    const settleBytes = (deliveredBytes: number): void => {
+      if (sessionState !== undefined && !bytesSettled) {
+        bytesSettled = true;
+        sessionState.reservedOutputBytes -= byteReservation;
+        sessionState.usedOutputBytes += deliveredBytes;
+      }
+    };
+    const executedCtx = (deliveredBytes: number) =>
+      sessionState !== undefined && sessionId !== undefined
+        ? {
+            sessionId,
+            state: sessionState,
+            charged: { calls: 1, outputBytes: deliveredBytes, costUnits },
+          }
+        : undefined;
+
     this.active += 1;
     try {
       const handlerPromise = Promise.resolve().then(() =>
-        tool.handler(args as Record<string, unknown>, { signal: controller.signal, tool: name }),
+        tool.handler(args as Record<string, unknown>, {
+          signal: controller.signal,
+          tool: name,
+          ...(sessionId !== undefined ? { sessionId } : {}),
+        }),
       );
       // A handler that settles after a timeout must not surface as an
       // unhandled rejection; the timeout verdict already stands.
@@ -266,31 +656,47 @@ export class ToolCallSandbox {
       try {
         raw = await Promise.race([handlerPromise, timeoutPromise]);
       } catch (err) {
+        // The handler ran, so calls and cost stay charged; no bytes delivered.
+        settleBytes(0);
         if (err === TIMEOUT_MARKER) {
-          return this.finish(startedAt, name, args, {
-            ok: false,
-            decision: "timeout",
-            truncated: false,
-            outputBytes: 0,
-            errorCode: "TIMEOUT",
-            errorMessage: `tool "${name}" exceeded its ${timeoutMs}ms timeout`,
-          });
+          return this.finish(
+            startedAt,
+            name,
+            args,
+            {
+              ok: false,
+              decision: "timeout",
+              truncated: false,
+              outputBytes: 0,
+              errorCode: "TIMEOUT",
+              errorMessage: `tool "${name}" exceeded its ${timeoutMs}ms timeout`,
+            },
+            executedCtx(0),
+          );
         }
         const code = err instanceof ToolError ? err.code : "TOOL_ERROR";
         const message = err instanceof Error ? err.message : String(err);
-        return this.finish(startedAt, name, args, {
-          ok: false,
-          decision: "error",
-          truncated: false,
-          outputBytes: 0,
-          errorCode: code,
-          errorMessage: message,
-        });
+        return this.finish(
+          startedAt,
+          name,
+          args,
+          {
+            ok: false,
+            decision: "error",
+            truncated: false,
+            outputBytes: 0,
+            errorCode: code,
+            errorMessage: message,
+          },
+          executedCtx(0),
+        );
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
 
-      // Gate 5: serialize and bound the output.
+      // Gate 6: serialize and bound the output. In a session the
+      // effective cap is the remaining byte allowance, so delivered
+      // bytes can never push the session over its byte budget.
       let text: string;
       if (typeof raw === "string") {
         text = raw;
@@ -300,14 +706,21 @@ export class ToolCallSandbox {
         try {
           text = JSON.stringify(raw) ?? "";
         } catch {
-          return this.finish(startedAt, name, args, {
-            ok: false,
-            decision: "error",
-            truncated: false,
-            outputBytes: 0,
-            errorCode: "OUTPUT_NOT_SERIALIZABLE",
-            errorMessage: `tool "${name}" returned output that is not JSON-serializable`,
-          });
+          settleBytes(0);
+          return this.finish(
+            startedAt,
+            name,
+            args,
+            {
+              ok: false,
+              decision: "error",
+              truncated: false,
+              outputBytes: 0,
+              errorCode: "OUTPUT_NOT_SERIALIZABLE",
+              errorMessage: `tool "${name}" returned output that is not JSON-serializable`,
+            },
+            executedCtx(0),
+          );
         }
       }
 
@@ -315,19 +728,29 @@ export class ToolCallSandbox {
       const outputBytes = bytes.length;
       let truncated = false;
       let output = text;
-      if (outputBytes > maxOutputBytes) {
+      if (outputBytes > effectiveMaxOutputBytes) {
         truncated = true;
-        output = bytes.subarray(0, maxOutputBytes).toString("utf8");
+        output = bytes.subarray(0, effectiveMaxOutputBytes).toString("utf8");
       }
+      const deliveredBytes = Buffer.byteLength(output, "utf8");
+      settleBytes(deliveredBytes);
 
-      return this.finish(startedAt, name, args, {
-        ok: true,
-        decision: "allow",
-        output,
-        truncated,
-        outputBytes,
-      });
+      return this.finish(
+        startedAt,
+        name,
+        args,
+        {
+          ok: true,
+          decision: "allow",
+          output,
+          truncated,
+          outputBytes,
+        },
+        executedCtx(deliveredBytes),
+      );
     } finally {
+      // Safety net for unexpected throws: never leak a byte reservation.
+      settleBytes(0);
       this.active -= 1;
     }
   }

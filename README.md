@@ -1,18 +1,19 @@
 # tool-call-sandbox
 
-A zero-dependency TypeScript sandbox for LLM agent tool calls: allowlisted tools, schema-validated arguments, per-call timeouts, bounded output, and a complete audit trail of every execution attempt.
+A zero-dependency TypeScript sandbox for LLM agent tool calls: allowlisted tools, schema-validated arguments, session-level tool-call budgets, per-call timeouts, bounded output, and a complete audit trail of every execution attempt.
 
 Node ≥ 20. No runtime dependencies.
 
 ## Why
 
-An LLM agent that can call tools is one prompt injection away from calling the wrong tool with the wrong arguments. The model is not a security boundary; the code that executes its tool calls has to be. This library puts five gates between a model's tool-call request and your handler:
+An LLM agent that can call tools is one prompt injection away from calling the wrong tool with the wrong arguments. The model is not a security boundary; the code that executes its tool calls has to be. This library puts six gates between a model's tool-call request and your handler:
 
 1. **Allowlist** — only registered tool names can run. A request for `shell` when no shell tool exists is denied before anything executes.
 2. **Argument validation** — arguments are checked against a JSON-Schema-style schema (types, required fields, string length, numeric ranges, enums, additional-property rejection) by a hand-written validator.
-3. **Concurrency cap** — simultaneous executions are bounded; excess calls are denied rather than queued into unbounded pending work.
-4. **Timeout** — each call gets a deadline. The deadline fires an `AbortSignal` into the handler, and the timeout verdict stands even if the handler ignores the signal.
-5. **Output cap** — serialized output is truncated to a byte budget and flagged `truncated`, so a tool cannot flood the model's context (or your logs) with megabytes of text.
+3. **Session budget** — per-session quotas on executed calls, cumulative delivered output bytes, and cost units are checked and reserved before execution. A runaway loop of individually legal calls hits the budget wall and is denied by dimension (`BUDGET_EXHAUSTED`) without its handler running.
+4. **Concurrency cap** — simultaneous executions are bounded; excess calls are denied rather than queued into unbounded pending work.
+5. **Timeout** — each call gets a deadline. The deadline fires an `AbortSignal` into the handler, and the timeout verdict stands even if the handler ignores the signal.
+6. **Output cap** — serialized output is truncated to a byte budget and flagged `truncated`, so a tool cannot flood the model's context (or your logs) with megabytes of text.
 
 Every call — allowed, denied, timed out, or errored — produces an audit entry: sequence number, timestamp, tool name, a SHA-256 hash of the canonicalized arguments (never the argument values), the verdict, and the duration.
 
@@ -20,7 +21,7 @@ Every call — allowed, denied, timed out, or errored — produces an audit entr
 
 ```bash
 npm install
-npm test     # 35 tests
+npm test     # 54 tests
 npm run demo
 ```
 
@@ -61,6 +62,37 @@ sandbox.register({
 });
 ```
 
+## Session budgets
+
+Per-call gates bound a single execution; they do not bound a loop. An agent stuck retrying a legal tool call passes every per-call gate forever. Session budgets bound the aggregate:
+
+```ts
+sandbox.register({
+  name: "search",
+  description: "Search the corpus.",
+  inputSchema: { type: "object", required: ["q"], properties: { q: { type: "string" } } },
+  costUnits: 5, // declared cost per execution; defaults to 1, 0 is free
+  handler: async (args) => search(args.q as string),
+});
+
+sandbox.openSession("run-42", { maxCalls: 50, maxOutputBytes: 65_536, maxCostUnits: 200 });
+
+const result = await sandbox.execute("search", { q: "refund policy" }, { sessionId: "run-42" });
+// result.budget: { usedCalls, usedOutputBytes, usedCostUnits, remainingCalls, ... }
+
+sandbox.budgetSnapshot("run-42"); // current usage and remaining quota
+sandbox.resetSession("run-42");   // zero the counters, keep the limits
+```
+
+Semantics, precisely:
+
+- **Checked before execution, never after.** Calls and cost are known up front: if `used + this call` would exceed `maxCalls` or `maxCostUnits`, the call is denied with `BUDGET_EXHAUSTED` and `budgetDimension` naming the dimension (`calls` / `costUnits` / `outputBytes`). Landing exactly on a limit is allowed.
+- **Bytes are a hard cumulative cap on delivered output.** A call's effective output cap is tightened to the session's remaining byte allowance, so a crossing output is truncated at the allowance and cumulative delivered bytes never exceed `maxOutputBytes`. Once the allowance is spent, the next call is denied (`outputBytes`) before executing. In-flight calls reserve their allowance, so concurrent calls cannot spend the same bytes twice; unused reservation is released when a call settles.
+- **Reservations are atomic.** Budget is reserved in the same synchronous step as the concurrency slot, before any `await`, so two concurrent calls cannot both pass the same quota.
+- **Only executed calls charge.** Allowlist, validation, session, budget, and concurrency denials charge nothing. Executions that error or time out still charge calls and cost (the handler ran) and zero bytes.
+- **Sessions are isolated and auditable.** Different `sessionId`s never share counters. Every session audit entry carries its charges and the post-call remaining-quota snapshot, so usage recomputes from the audit log alone. Executing in a session that was never opened denies with `SESSION_NOT_FOUND`. Calls without a `sessionId` are unbudgeted, as before.
+- A sandbox-wide default can be set with `new ToolCallSandbox({ sessionBudget })`; `openSession(id)` then applies it.
+
 ## Demo output
 
 Actual output from `npm run demo` (timestamps and durations vary per run):
@@ -74,10 +106,17 @@ Actual output from `npm run demo` (timestamps and durations vary per run):
 #6 slow_echo -> timeout TIMEOUT: tool "slow_echo" exceeded its 50ms timeout
 #7 slow_echo -> allow (truncated) "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 
+Session budget (agent loop hits the wall):
+#8 calculator [demo-loop] -> allow "2" | remaining calls=2 bytes=63 cost=2
+#9 calculator [demo-loop] -> allow "4" | remaining calls=1 bytes=62 cost=1
+#10 calculator [demo-loop] -> allow "6" | remaining calls=0 bytes=61 cost=0
+#11 calculator [demo-loop] -> deny BUDGET_EXHAUSTED (calls): session "demo-loop" call budget exhausted (3/3 calls used) | remaining calls=0 bytes=61 cost=0
+
 Audit trail (NDJSON):
-{"seq":1,"timestamp":"2026-12-20T04:33:45.087Z","tool":"calculator","argsHash":"a5adae52cd195f3ec6afb37834f2cc0c15b901c90db70fabf48de92b1bfabdc6","decision":"allow","durationMs":2,"truncated":false,"outputBytes":2}
-{"seq":2,"timestamp":"2026-12-20T04:33:45.090Z","tool":"shell","argsHash":"2433964cb762be1fbb471a8755c164959036372028b55a0e91103de4459f4137","decision":"deny","durationMs":0,"truncated":false,"outputBytes":0,"errorCode":"TOOL_NOT_ALLOWED"}
-{"seq":6,"timestamp":"2026-12-20T04:33:45.145Z","tool":"slow_echo","argsHash":"2a7d13f45eba5031c751b57886431ed6be8a01481096fdf9dfa1e58b317aedb2","decision":"timeout","durationMs":52,"truncated":false,"outputBytes":0,"errorCode":"TIMEOUT"}
+{"seq":1,"timestamp":"2026-12-21T06:37:37.166Z","tool":"calculator","argsHash":"a5adae52cd195f3ec6afb37834f2cc0c15b901c90db70fabf48de92b1bfabdc6","decision":"allow","durationMs":1,"truncated":false,"outputBytes":2}
+{"seq":2,"timestamp":"2026-12-21T06:37:37.171Z","tool":"shell","argsHash":"2433964cb762be1fbb471a8755c164959036372028b55a0e91103de4459f4137","decision":"deny","durationMs":0,"truncated":false,"outputBytes":0,"errorCode":"TOOL_NOT_ALLOWED"}
+{"seq":8,"timestamp":"2026-12-21T06:37:37.238Z","tool":"calculator","argsHash":"11d64d5583a60aae7f801f3d65644c71abb9440c4cde11c7514f0e8291a682e1","decision":"allow","durationMs":0,"truncated":false,"outputBytes":1,"sessionId":"demo-loop","budget":{"chargedCalls":1,"chargedOutputBytes":1,"chargedCostUnits":1,"usedCalls":1,"usedOutputBytes":1,"usedCostUnits":1,"remainingCalls":2,"remainingOutputBytes":63,"remainingCostUnits":2}}
+{"seq":11,"timestamp":"2026-12-21T06:37:37.242Z","tool":"calculator","argsHash":"61bc0d7a017af1597dc2113faf2e2a7a09c9e006f522acbfe9285a556f8e4608","decision":"deny","durationMs":0,"truncated":false,"outputBytes":0,"errorCode":"BUDGET_EXHAUSTED","sessionId":"demo-loop","budget":{"chargedCalls":0,"chargedOutputBytes":0,"chargedCostUnits":0,"usedCalls":3,"usedOutputBytes":3,"usedCostUnits":3,"remainingCalls":0,"remainingOutputBytes":61,"remainingCostUnits":0,"exhaustedDimension":"calls"}}
 ```
 
 ## Threat model
@@ -87,6 +126,7 @@ The attacker controls text the model reads: a web page, a document, a user messa
 - **Wrong tool**: the model asks for a tool that should not exist in this deployment → allowlist denial, audited.
 - **Right tool, poisoned arguments**: a file path that escapes the workspace, an order id with SQL in it, a URL pointing at a cloud metadata endpoint → schema validation plus per-tool domain boundaries (the bundled `read_file` refuses paths outside its root after symlink resolution; `http_get` checks every redirect hop against its host allowlist; `calculator` parses arithmetic by hand and never evaluates code).
 - **Resource abuse**: a tool call that hangs, floods output, or fans out into hundreds of parallel calls → timeout, output cap, and concurrency cap.
+- **The infinite legal loop**: every individual call is allowlisted, valid, fast, and small, but the agent never stops — cost and abuse accumulate without any single call misbehaving → session budget (calls / delivered bytes / cost units) denies by dimension before execution once the quota is spent.
 - **After the fact**: every attempt is in the audit log with a hash of its arguments, so you can prove what the agent tried to do without storing sensitive argument values.
 
 ## Honest boundaries
@@ -97,14 +137,18 @@ This is an in-process guardrail layer, not OS-level isolation:
 - A handler that ignores its `AbortSignal` keeps running in the background after a timeout verdict. The verdict and audit entry are final, but the work itself is not forcibly killed — handlers should honor the signal.
 - The schema validator is a deliberate subset of JSON Schema (no `$ref`, no `oneOf`/`anyOf`, no format assertions). It covers the checks that matter at a tool boundary; it is not a general-purpose validator.
 - The audit log is an in-memory bounded ring (default 1,000 entries). Ship `auditNdjson()` to your log pipeline if you need durability.
+- Session budgets are in-process metering: counters live in this sandbox instance and reset with the process. `costUnits` is a declarative per-tool estimate declared by the tool author, not measured billing — a tool that secretly does expensive work still charges only its declared units. Budgets bound aggregate volume, not the cost of any single handler's internals.
 
 ## API
 
 | Export | Purpose |
 | --- | --- |
-| `ToolCallSandbox` | Registry + gated execution + audit log. Options: `defaultTimeoutMs`, `defaultMaxOutputBytes`, `maxConcurrent`, `auditCapacity`, injectable `now` clock. |
-| `sandbox.register(tool)` | Add a tool: `name`, `description`, `inputSchema`, optional `timeoutMs` / `maxOutputBytes`, `handler(args, { signal, tool })`. |
-| `sandbox.execute(name, args, opts?)` | Run one gated call. Returns `ExecutionResult` with `decision` (`allow` / `deny` / `timeout` / `error`), `output`, `truncated`, `errorCode`, `validationIssues`, `durationMs`, `auditSeq`. |
+| `ToolCallSandbox` | Registry + gated execution + audit log. Options: `defaultTimeoutMs`, `defaultMaxOutputBytes`, `maxConcurrent`, `auditCapacity`, injectable `now` clock, default `sessionBudget`. |
+| `sandbox.register(tool)` | Add a tool: `name`, `description`, `inputSchema`, optional `timeoutMs` / `maxOutputBytes` / `costUnits` (default 1), `handler(args, { signal, tool, sessionId? })`. |
+| `sandbox.execute(name, args, opts?)` | Run one gated call. `opts` may carry `sessionId` to run inside a budgeted session. Returns `ExecutionResult` with `decision` (`allow` / `deny` / `timeout` / `error`), `output`, `truncated`, `errorCode`, `validationIssues`, `durationMs`, `auditSeq`, plus `budget` snapshot and `budgetDimension` for session calls. |
+| `sandbox.openSession(id, budget?)` | Open an isolated budgeted session (`maxCalls` / `maxOutputBytes` / `maxCostUnits`, at least one). Returns the initial `BudgetSnapshot`. |
+| `sandbox.budgetSnapshot(id)` | Current usage and remaining quota, or `undefined` for an unknown session. |
+| `sandbox.resetSession(id)` | Zero a session's usage counters, keeping its limits. |
 | `sandbox.auditLog()` / `sandbox.auditNdjson()` | Audit entries (defensive copies) or NDJSON export. |
 | `validate(value, schema)` | The standalone argument validator; returns `ValidationIssue[]` with `path`, `code`, `message`. |
 | `hashArgs(args)` / `canonicalJson(value)` | Canonical JSON (sorted keys) and its SHA-256 hash, as used by the audit log. |
@@ -113,11 +157,11 @@ This is an in-process guardrail layer, not OS-level isolation:
 | `createHttpGetTool({ allowedHosts, fetchImpl? })` | Example tool: HTTP GET with a host allowlist enforced on the initial URL and every redirect. `fetchImpl` is injectable for tests. |
 | `ToolError` | Typed error with a stable `code`; handlers throw it to control their `errorCode`. |
 
-Error codes: `TOOL_NOT_ALLOWED`, `INVALID_ARGUMENTS`, `CONCURRENCY_LIMIT`, `TIMEOUT`, `OUTPUT_NOT_SERIALIZABLE`, plus tool-specific codes (`PATH_OUTSIDE_ROOT`, `HOST_NOT_ALLOWED`, `DIVISION_BY_ZERO`, …).
+Error codes: `TOOL_NOT_ALLOWED`, `INVALID_ARGUMENTS`, `BUDGET_EXHAUSTED` (with `budgetDimension`), `SESSION_NOT_FOUND`, `CONCURRENCY_LIMIT`, `TIMEOUT`, `OUTPUT_NOT_SERIALIZABLE`, plus tool-specific codes (`PATH_OUTSIDE_ROOT`, `HOST_NOT_ALLOWED`, `DIVISION_BY_ZERO`, …). Session management throws `ToolError` with `INVALID_BUDGET` / `INVALID_SESSION` / `SESSION_EXISTS` / `SESSION_NOT_FOUND` on misuse.
 
 ## Tests
 
-35 tests cover the gates end to end: unregistered-tool denial, each validation failure class, timeout verdicts with and without signal cooperation, byte-exact truncation (including multi-byte UTF-8), the concurrency cap, audit completeness and canonical hashing, and the three example tools' domain boundaries (path traversal, expression injection, redirect-to-attacker-host).
+54 tests cover the gates end to end: unregistered-tool denial, each validation failure class, timeout verdicts with and without signal cooperation, byte-exact truncation (including multi-byte UTF-8), the concurrency cap, audit completeness and canonical hashing, session budgets (each dimension's denial, exact-limit admission, over-budget handlers never running, session isolation and reset, audit recompute, atomic reservation under concurrency), and the three example tools' domain boundaries (path traversal, expression injection, redirect-to-attacker-host).
 
 ## License
 
