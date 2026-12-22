@@ -14,6 +14,7 @@ import { ToolError, type ToolDefinition } from "./sandbox.js";
 export function createReadFileTool(rootDir: string): ToolDefinition {
   return {
     name: "read_file",
+    capabilities: ["read"],
     description: "Read a UTF-8 text file inside the configured root directory.",
     inputSchema: {
       type: "object",
@@ -145,6 +146,7 @@ export function evaluateExpression(source: string): number {
 export function createCalculatorTool(): ToolDefinition {
   return {
     name: "calculator",
+    capabilities: ["read"],
     description: "Evaluate an arithmetic expression (+ - * / % and parentheses). No variables, no functions.",
     inputSchema: {
       type: "object",
@@ -203,6 +205,7 @@ export function createHttpGetTool(options: HttpGetToolOptions): ToolDefinition {
 
   return {
     name: "http_get",
+    capabilities: ["network"],
     description: "HTTP GET against an explicit host allowlist. Redirects must stay on the allowlist.",
     inputSchema: {
       type: "object",

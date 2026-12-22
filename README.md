@@ -1,19 +1,20 @@
 # tool-call-sandbox
 
-A zero-dependency TypeScript sandbox for LLM agent tool calls: allowlisted tools, schema-validated arguments, session-level tool-call budgets, per-call timeouts, bounded output, and a complete audit trail of every execution attempt.
+A zero-dependency TypeScript sandbox for LLM agent tool calls: allowlisted tools, schema-validated arguments, capability policy with human approval gates, session-level tool-call budgets, per-call timeouts, bounded output, and a complete audit trail of every execution attempt.
 
 Node ≥ 20. No runtime dependencies.
 
 ## Why
 
-An LLM agent that can call tools is one prompt injection away from calling the wrong tool with the wrong arguments. The model is not a security boundary; the code that executes its tool calls has to be. This library puts six gates between a model's tool-call request and your handler:
+An LLM agent that can call tools is one prompt injection away from calling the wrong tool with the wrong arguments. The model is not a security boundary; the code that executes its tool calls has to be. This library puts seven gates between a model's tool-call request and your handler:
 
 1. **Allowlist** — only registered tool names can run. A request for `shell` when no shell tool exists is denied before anything executes.
 2. **Argument validation** — arguments are checked against a JSON-Schema-style schema (types, required fields, string length, numeric ranges, enums, additional-property rejection) by a hand-written validator.
-3. **Session budget** — per-session quotas on executed calls, cumulative delivered output bytes, and cost units are checked and reserved before execution. A runaway loop of individually legal calls hits the budget wall and is denied by dimension (`BUDGET_EXHAUSTED`) without its handler running.
-4. **Concurrency cap** — simultaneous executions are bounded; excess calls are denied rather than queued into unbounded pending work.
-5. **Timeout** — each call gets a deadline. The deadline fires an `AbortSignal` into the handler, and the timeout verdict stands even if the handler ignores the signal.
-6. **Output cap** — serialized output is truncated to a byte budget and flagged `truncated`, so a tool cannot flood the model's context (or your logs) with megabytes of text.
+3. **Capability policy** — tools declare what they can do (`read` / `write` / `network` / `destructive`; undeclared means destructive). Policy maps each class to `allow` / `deny` / `requireApproval`, per-tool entries can only tighten, and a destructive call can be held for a human approver before anything executes. Every non-approval outcome fails closed.
+4. **Session budget** — per-session quotas on executed calls, cumulative delivered output bytes, and cost units are checked and reserved before execution. A runaway loop of individually legal calls hits the budget wall and is denied by dimension (`BUDGET_EXHAUSTED`) without its handler running.
+5. **Concurrency cap** — simultaneous executions are bounded; excess calls are denied rather than queued into unbounded pending work.
+6. **Timeout** — each call gets a deadline. The deadline fires an `AbortSignal` into the handler, and the timeout verdict stands even if the handler ignores the signal.
+7. **Output cap** — serialized output is truncated to a byte budget and flagged `truncated`, so a tool cannot flood the model's context (or your logs) with megabytes of text.
 
 Every call — allowed, denied, timed out, or errored — produces an audit entry: sequence number, timestamp, tool name, a SHA-256 hash of the canonicalized arguments (never the argument values), the verdict, and the duration.
 
@@ -21,7 +22,7 @@ Every call — allowed, denied, timed out, or errored — produces an audit entr
 
 ```bash
 npm install
-npm test     # 54 tests
+npm test     # 72 tests
 npm run demo
 ```
 
@@ -93,6 +94,42 @@ Semantics, precisely:
 - **Sessions are isolated and auditable.** Different `sessionId`s never share counters. Every session audit entry carries its charges and the post-call remaining-quota snapshot, so usage recomputes from the audit log alone. Executing in a session that was never opened denies with `SESSION_NOT_FOUND`. Calls without a `sessionId` are unbudgeted, as before.
 - A sandbox-wide default can be set with `new ToolCallSandbox({ sessionBudget })`; `openSession(id)` then applies it.
 
+## Capability policy and human approval
+
+Registration alone should not make a write tool as easy to call as a read tool. Tools declare capabilities, and policy decides what each class needs:
+
+```ts
+const sandbox = new ToolCallSandbox({
+  capabilityPolicy: {
+    capabilities: { read: "allow", network: "requireApproval", destructive: "requireApproval" },
+    tools: { export_all: "deny" }, // per-tool entries can only tighten, never loosen
+  },
+  approver: async (request) => {
+    // request: { tool, argsHash, capabilities, sessionId?, requestedAt }
+    // Argument values are not included; wire this to your review queue.
+    return { approved: true, approver: "ops-lead", reason: "ticket 42" };
+  },
+  approvalTimeoutMs: 30_000, // default; expiry fails closed
+});
+
+sandbox.register({
+  name: "delete_record",
+  description: "Permanently delete a record.",
+  capabilities: ["destructive"],
+  inputSchema: { type: "object", required: ["id"], properties: { id: { type: "string" } } },
+  handler: async (args) => deleteRecord(args.id as string),
+});
+```
+
+Semantics, precisely:
+
+- **Undeclared means destructive.** A tool that forgets `capabilities` is treated as `["destructive"]`, never as read-only. Declaring an empty array or an unknown capability is rejected at registration. The bundled tools declare theirs: `read_file` and `calculator` are `read`, `http_get` is `network`.
+- **Strictest action wins.** The effective action is the strictest of every capability the tool carries and any per-tool entry (`deny` > `requireApproval` > `allow`). A per-tool `allow` cannot loosen a capability `deny`; a per-tool `requireApproval` tightens a read tool. Capabilities with no policy entry default to `read: allow`, `write` / `network` / `destructive: requireApproval`.
+- **The gate is opt-in.** Setting `capabilityPolicy` or `approver` enables enforcement; with neither, calls run exactly as before and capabilities are only reported via `listTools()`.
+- **Approval happens before execution, budget, and the concurrency slot.** A refused call charges no session budget and holds no slot while a human decides. The approver sees the tool name, capability set, session id, and the SHA-256 hash of the canonicalized arguments (the same hash the audit log stores) — not the argument values, so the approval surface is not a side channel for sensitive arguments.
+- **Everything fails closed.** Policy `deny` (`CAPABILITY_DENIED`), refused approval (`APPROVAL_DENIED`), approval timeout (`APPROVAL_TIMEOUT`, a late verdict does not execute), approver throwing or returning a malformed verdict (`APPROVAL_ERROR`), and `requireApproval` with no approver configured (`APPROVAL_UNAVAILABLE`) all keep the handler from running.
+- **Decisions are audited.** The audit entry and the result carry the effective `capabilities` and, when policy denied or approval was required, an `approval` record: action, outcome, approver identity, reason, argument hash, and decision time — in the same audit chain as the execution itself.
+
 ## Demo output
 
 Actual output from `npm run demo` (timestamps and durations vary per run):
@@ -112,6 +149,12 @@ Session budget (agent loop hits the wall):
 #10 calculator [demo-loop] -> allow "6" | remaining calls=0 bytes=61 cost=0
 #11 calculator [demo-loop] -> deny BUDGET_EXHAUSTED (calls): session "demo-loop" call budget exhausted (3/3 calls used) | remaining calls=0 bytes=61 cost=0
 
+Capability policy (destructive tool needs a human):
+  approval requested: delete_record [destructive] argsHash=c5e1b40b2dc9…
+#1 delete_record -> deny APPROVAL_DENIED: approval denied for tool "delete_record" (destructive); not executed | records left=1
+  approval requested: delete_record [destructive] argsHash=c5e1b40b2dc9…
+#2 delete_record -> allow "deleted rec-1" | records left=0
+
 Audit trail (NDJSON):
 {"seq":1,"timestamp":"2026-12-21T06:37:37.166Z","tool":"calculator","argsHash":"a5adae52cd195f3ec6afb37834f2cc0c15b901c90db70fabf48de92b1bfabdc6","decision":"allow","durationMs":1,"truncated":false,"outputBytes":2}
 {"seq":2,"timestamp":"2026-12-21T06:37:37.171Z","tool":"shell","argsHash":"2433964cb762be1fbb471a8755c164959036372028b55a0e91103de4459f4137","decision":"deny","durationMs":0,"truncated":false,"outputBytes":0,"errorCode":"TOOL_NOT_ALLOWED"}
@@ -125,6 +168,7 @@ The attacker controls text the model reads: a web page, a document, a user messa
 
 - **Wrong tool**: the model asks for a tool that should not exist in this deployment → allowlist denial, audited.
 - **Right tool, poisoned arguments**: a file path that escapes the workspace, an order id with SQL in it, a URL pointing at a cloud metadata endpoint → schema validation plus per-tool domain boundaries (the bundled `read_file` refuses paths outside its root after symlink resolution; `http_get` checks every redirect hop against its host allowlist; `calculator` parses arithmetic by hand and never evaluates code).
+- **Right tool, wrong blast radius**: a registered delete/export/pay tool is one injected instruction away from running with valid arguments → capability policy holds write/network/destructive classes for human approval (or denies them outright), and undeclared tools default to destructive so a forgotten declaration cannot downgrade a tool to read-only.
 - **Resource abuse**: a tool call that hangs, floods output, or fans out into hundreds of parallel calls → timeout, output cap, and concurrency cap.
 - **The infinite legal loop**: every individual call is allowlisted, valid, fast, and small, but the agent never stops — cost and abuse accumulate without any single call misbehaving → session budget (calls / delivered bytes / cost units) denies by dimension before execution once the quota is spent.
 - **After the fact**: every attempt is in the audit log with a hash of its arguments, so you can prove what the agent tried to do without storing sensitive argument values.
@@ -137,15 +181,16 @@ This is an in-process guardrail layer, not OS-level isolation:
 - A handler that ignores its `AbortSignal` keeps running in the background after a timeout verdict. The verdict and audit entry are final, but the work itself is not forcibly killed — handlers should honor the signal.
 - The schema validator is a deliberate subset of JSON Schema (no `$ref`, no `oneOf`/`anyOf`, no format assertions). It covers the checks that matter at a tool boundary; it is not a general-purpose validator.
 - The audit log is an in-memory bounded ring (default 1,000 entries). Ship `auditNdjson()` to your log pipeline if you need durability.
+- The approver is an injected callback; there is no built-in approval UI, queue, or identity system. `approver` names in the audit log are whatever your callback returns — authenticate the human in your own review surface. Capabilities are declarations by the tool author: a tool that declares `read` but secretly writes is lying to the policy, and the sandbox cannot detect that (same trust boundary as handlers themselves).
 - Session budgets are in-process metering: counters live in this sandbox instance and reset with the process. `costUnits` is a declarative per-tool estimate declared by the tool author, not measured billing — a tool that secretly does expensive work still charges only its declared units. Budgets bound aggregate volume, not the cost of any single handler's internals.
 
 ## API
 
 | Export | Purpose |
 | --- | --- |
-| `ToolCallSandbox` | Registry + gated execution + audit log. Options: `defaultTimeoutMs`, `defaultMaxOutputBytes`, `maxConcurrent`, `auditCapacity`, injectable `now` clock, default `sessionBudget`. |
-| `sandbox.register(tool)` | Add a tool: `name`, `description`, `inputSchema`, optional `timeoutMs` / `maxOutputBytes` / `costUnits` (default 1), `handler(args, { signal, tool, sessionId? })`. |
-| `sandbox.execute(name, args, opts?)` | Run one gated call. `opts` may carry `sessionId` to run inside a budgeted session. Returns `ExecutionResult` with `decision` (`allow` / `deny` / `timeout` / `error`), `output`, `truncated`, `errorCode`, `validationIssues`, `durationMs`, `auditSeq`, plus `budget` snapshot and `budgetDimension` for session calls. |
+| `ToolCallSandbox` | Registry + gated execution + audit log. Options: `defaultTimeoutMs`, `defaultMaxOutputBytes`, `maxConcurrent`, `auditCapacity`, injectable `now` clock, default `sessionBudget`, `capabilityPolicy`, `approver`, `approvalTimeoutMs`. |
+| `sandbox.register(tool)` | Add a tool: `name`, `description`, `inputSchema`, optional `timeoutMs` / `maxOutputBytes` / `costUnits` (default 1) / `capabilities` (default `["destructive"]`), `handler(args, { signal, tool, sessionId? })`. |
+| `sandbox.execute(name, args, opts?)` | Run one gated call. `opts` may carry `sessionId` to run inside a budgeted session. Returns `ExecutionResult` with `decision` (`allow` / `deny` / `timeout` / `error`), `output`, `truncated`, `errorCode`, `validationIssues`, `durationMs`, `auditSeq`, plus `budget` snapshot and `budgetDimension` for session calls, and `capabilities` / `approval` when the capability gate is enabled. |
 | `sandbox.openSession(id, budget?)` | Open an isolated budgeted session (`maxCalls` / `maxOutputBytes` / `maxCostUnits`, at least one). Returns the initial `BudgetSnapshot`. |
 | `sandbox.budgetSnapshot(id)` | Current usage and remaining quota, or `undefined` for an unknown session. |
 | `sandbox.resetSession(id)` | Zero a session's usage counters, keeping its limits. |
@@ -157,11 +202,11 @@ This is an in-process guardrail layer, not OS-level isolation:
 | `createHttpGetTool({ allowedHosts, fetchImpl? })` | Example tool: HTTP GET with a host allowlist enforced on the initial URL and every redirect. `fetchImpl` is injectable for tests. |
 | `ToolError` | Typed error with a stable `code`; handlers throw it to control their `errorCode`. |
 
-Error codes: `TOOL_NOT_ALLOWED`, `INVALID_ARGUMENTS`, `BUDGET_EXHAUSTED` (with `budgetDimension`), `SESSION_NOT_FOUND`, `CONCURRENCY_LIMIT`, `TIMEOUT`, `OUTPUT_NOT_SERIALIZABLE`, plus tool-specific codes (`PATH_OUTSIDE_ROOT`, `HOST_NOT_ALLOWED`, `DIVISION_BY_ZERO`, …). Session management throws `ToolError` with `INVALID_BUDGET` / `INVALID_SESSION` / `SESSION_EXISTS` / `SESSION_NOT_FOUND` on misuse.
+Error codes: `TOOL_NOT_ALLOWED`, `INVALID_ARGUMENTS`, `CAPABILITY_DENIED`, `APPROVAL_DENIED`, `APPROVAL_TIMEOUT`, `APPROVAL_UNAVAILABLE`, `APPROVAL_ERROR`, `BUDGET_EXHAUSTED` (with `budgetDimension`), `SESSION_NOT_FOUND`, `CONCURRENCY_LIMIT`, `TIMEOUT`, `OUTPUT_NOT_SERIALIZABLE`, plus tool-specific codes (`PATH_OUTSIDE_ROOT`, `HOST_NOT_ALLOWED`, `DIVISION_BY_ZERO`, …). Session management throws `ToolError` with `INVALID_BUDGET` / `INVALID_SESSION` / `SESSION_EXISTS` / `SESSION_NOT_FOUND` on misuse; invalid capability declarations throw `INVALID_TOOL` and invalid policy throws `INVALID_POLICY`.
 
 ## Tests
 
-54 tests cover the gates end to end: unregistered-tool denial, each validation failure class, timeout verdicts with and without signal cooperation, byte-exact truncation (including multi-byte UTF-8), the concurrency cap, audit completeness and canonical hashing, session budgets (each dimension's denial, exact-limit admission, over-budget handlers never running, session isolation and reset, audit recompute, atomic reservation under concurrency), and the three example tools' domain boundaries (path traversal, expression injection, redirect-to-attacker-host).
+72 tests cover the gates end to end: unregistered-tool denial, each validation failure class, timeout verdicts with and without signal cooperation, byte-exact truncation (including multi-byte UTF-8), the concurrency cap, audit completeness and canonical hashing, session budgets (each dimension's denial, exact-limit admission, over-budget handlers never running, session isolation and reset, audit recompute, atomic reservation under concurrency), capability policy (undeclared-as-destructive approval, deny/strictest-wins, approval refusal/timeout/error/malformed/unavailable all fail-closed with handlers never running, approval audit records, no budget charge on refusal), and the three example tools' domain boundaries (path traversal, expression injection, redirect-to-attacker-host).
 
 ## License
 

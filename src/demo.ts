@@ -90,8 +90,53 @@ async function main(): Promise<void> {
     );
   }
 
+  // Capability policy + human approval: a destructive tool cannot run
+  // on the model's say-so. The injected approver refuses the first
+  // delete and approves the second; both verdicts land in the audit
+  // log with the approver's name and the argument hash.
+  console.log("\nCapability policy (destructive tool needs a human):");
+  let approvals = 0;
+  const guarded = new ToolCallSandbox({
+    approver: (request) => {
+      approvals += 1;
+      console.log(
+        `  approval requested: ${request.tool} [${request.capabilities.join(", ")}] argsHash=${request.argsHash.slice(0, 12)}…`,
+      );
+      return approvals === 1
+        ? { approved: false, approver: "ops-lead", reason: "no ticket attached" }
+        : { approved: true, approver: "ops-lead", reason: "ticket 42" };
+    },
+  });
+  const records = new Set(["rec-1"]);
+  guarded.register({
+    name: "delete_record",
+    description: "Permanently delete a record.",
+    capabilities: ["destructive"],
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      additionalProperties: false,
+      properties: { id: { type: "string" } },
+    },
+    handler: (args) => {
+      records.delete(args["id"] as string);
+      return `deleted ${String(args["id"])}`;
+    },
+  });
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const result = await guarded.execute("delete_record", { id: "rec-1" });
+    const shown =
+      result.output !== undefined
+        ? JSON.stringify(result.output)
+        : `${result.errorCode}: ${result.errorMessage}`;
+    console.log(
+      `#${result.auditSeq} delete_record -> ${result.decision} ${shown} | records left=${records.size}`,
+    );
+  }
+
   console.log("\nAudit trail (NDJSON):");
   console.log(sandbox.auditNdjson());
+  console.log(guarded.auditNdjson());
 }
 
 await main();

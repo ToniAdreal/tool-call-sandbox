@@ -7,11 +7,14 @@ import { validate, type Schema, type ValidationIssue } from "./validate.js";
  * Every execution passes the same gates, in order:
  *   1. allowlist  — only registered tool names may run at all
  *   2. validation — arguments must satisfy the tool's schema
- *   3. budget     — session quotas (calls / delivered bytes / cost units)
+ *   3. capability — declared tool capabilities (read / write / network /
+ *                   destructive) are checked against policy; destructive
+ *                   calls can require human approval before execution
+ *   4. budget     — session quotas (calls / delivered bytes / cost units)
  *                   are checked and reserved before anything executes
- *   4. concurrency — a hard cap on simultaneous executions
- *   5. timeout    — a per-call deadline, propagated via AbortSignal
- *   6. output cap — serialized output is truncated to a byte budget
+ *   5. concurrency — a hard cap on simultaneous executions
+ *   6. timeout    — a per-call deadline, propagated via AbortSignal
+ *   7. output cap — serialized output is truncated to a byte budget
  *
  * Every call, allowed or not, produces an audit entry. The audit log
  * stores a SHA-256 hash of the canonicalized arguments, never the
@@ -32,6 +35,75 @@ export interface ToolContext {
 
 export type ToolHandler = (args: Record<string, unknown>, ctx: ToolContext) => Promise<unknown> | unknown;
 
+/**
+ * What a tool can do to the world, declared by its author. A tool may
+ * carry several capabilities (a network write is both). Undeclared
+ * tools are treated as `destructive`: the conservative default, so a
+ * tool that forgets to declare never silently inherits read access.
+ */
+export type ToolCapability = "read" | "write" | "network" | "destructive";
+
+/** What policy does with a capability class. Strictest action wins. */
+export type CapabilityAction = "allow" | "deny" | "requireApproval";
+
+/**
+ * Capability policy. `capabilities` sets the action per capability
+ * class; `tools` sets a per-tool action. The effective action for a
+ * call is the strictest of every applicable entry
+ * (deny > requireApproval > allow), so a per-tool entry can tighten
+ * a capability default but never loosen it, and vice versa.
+ * Capabilities with no entry default to: read -> allow,
+ * write / network / destructive -> requireApproval.
+ */
+export interface CapabilityPolicy {
+  capabilities?: Partial<Record<ToolCapability, CapabilityAction>>;
+  tools?: Record<string, CapabilityAction>;
+}
+
+/**
+ * What the approver is shown. Argument values are deliberately not
+ * included: the approver decides from the tool, its capabilities,
+ * and the canonical-args hash (the same hash the audit log stores),
+ * so approval UIs never become a side channel for argument values.
+ * Callers that need the human to see arguments can close over them
+ * in their own approver implementation.
+ */
+export interface ApprovalRequest {
+  tool: string;
+  argsHash: string;
+  capabilities: ToolCapability[];
+  sessionId?: string;
+  requestedAt: string;
+}
+
+/** Approver verdict: a bare boolean, or a named decision with a reason. */
+export type ApprovalDecision =
+  | boolean
+  | { approved: boolean; approver?: string; reason?: string };
+
+/**
+ * Injected human-approval callback. There is no built-in approval UI:
+ * wire this to your own review queue, chat prompt, or ticket system.
+ * Returning false, throwing, returning a malformed verdict, or not
+ * answering within `approvalTimeoutMs` all fail closed: the handler
+ * does not run.
+ */
+export type Approver = (
+  request: ApprovalRequest,
+) => Promise<ApprovalDecision> | ApprovalDecision;
+
+/** Approval outcome recorded on the audit entry and the result. */
+export interface ApprovalAudit {
+  /** Effective policy action for the call. */
+  action: CapabilityAction;
+  outcome: "approved" | "denied" | "timeout" | "unavailable" | "error";
+  capabilities: ToolCapability[];
+  argsHash: string;
+  approver?: string;
+  reason?: string;
+  decidedAt: string;
+}
+
 export interface ToolDefinition {
   name: string;
   description: string;
@@ -46,6 +118,11 @@ export interface ToolDefinition {
    * declarative estimate for budgeting, not real billing.
    */
   costUnits?: number;
+  /**
+   * Declared capabilities (read / write / network / destructive).
+   * Omit only for tools that should be treated as destructive.
+   */
+  capabilities?: ToolCapability[];
   handler: ToolHandler;
 }
 
@@ -105,6 +182,16 @@ export interface SandboxOptions {
   now?: () => number;
   /** Budget applied by `openSession` when no explicit budget is given. */
   sessionBudget?: SessionBudget;
+  /**
+   * Capability policy. Setting this (or `approver`) enables the
+   * capability gate; with neither set, calls run as before and
+   * capabilities are only reported, not enforced.
+   */
+  capabilityPolicy?: CapabilityPolicy;
+  /** Human-approval callback for requireApproval calls. */
+  approver?: Approver;
+  /** How long to wait for approval before failing closed. Default 30s. */
+  approvalTimeoutMs?: number;
 }
 
 export interface ExecuteOptions {
@@ -128,6 +215,10 @@ export interface AuditEntry {
   sessionId?: string;
   /** Budget charges and post-call quota snapshot for session calls. */
   budget?: BudgetAudit;
+  /** Effective capabilities, present when the capability gate is enabled. */
+  capabilities?: ToolCapability[];
+  /** Approval record, present when policy denied or required approval. */
+  approval?: ApprovalAudit;
 }
 
 export interface ExecutionResult {
@@ -150,6 +241,10 @@ export interface ExecutionResult {
   budget?: BudgetSnapshot;
   /** Which dimension ran out, when errorCode is BUDGET_EXHAUSTED. */
   budgetDimension?: BudgetDimension;
+  /** Effective capabilities, present when the capability gate is enabled. */
+  capabilities?: ToolCapability[];
+  /** Approval record, present when policy denied or required approval. */
+  approval?: ApprovalAudit;
 }
 
 export class ToolError extends Error {
@@ -236,6 +331,96 @@ function validateSessionId(sessionId: unknown): string {
   return sessionId;
 }
 
+const CAPABILITIES: readonly ToolCapability[] = ["read", "write", "network", "destructive"];
+const CAPABILITY_ACTIONS: readonly CapabilityAction[] = ["allow", "deny", "requireApproval"];
+const ACTION_STRICTNESS: Record<CapabilityAction, number> = {
+  allow: 0,
+  requireApproval: 1,
+  deny: 2,
+};
+const DEFAULT_CAPABILITY_ACTIONS: Record<ToolCapability, CapabilityAction> = {
+  read: "allow",
+  write: "requireApproval",
+  network: "requireApproval",
+  destructive: "requireApproval",
+};
+
+function normalizeCapabilities(
+  capabilities: ToolCapability[] | undefined,
+  toolName: string,
+): ToolCapability[] {
+  if (capabilities === undefined) return ["destructive"];
+  if (!Array.isArray(capabilities) || capabilities.length === 0) {
+    throw new ToolError(
+      "INVALID_TOOL",
+      `tool "${toolName}" capabilities must be a non-empty array when declared`,
+    );
+  }
+  const seen = new Set<ToolCapability>();
+  for (const capability of capabilities) {
+    if (!CAPABILITIES.includes(capability)) {
+      throw new ToolError(
+        "INVALID_TOOL",
+        `tool "${toolName}" declares unknown capability "${String(capability)}"`,
+      );
+    }
+    seen.add(capability);
+  }
+  return CAPABILITIES.filter((capability) => seen.has(capability));
+}
+
+function validateCapabilityPolicy(policy: CapabilityPolicy): CapabilityPolicy {
+  if (policy === null || typeof policy !== "object" || Array.isArray(policy)) {
+    throw new ToolError("INVALID_POLICY", "capabilityPolicy must be an object");
+  }
+  for (const key of Object.keys(policy)) {
+    if (key !== "capabilities" && key !== "tools") {
+      throw new ToolError("INVALID_POLICY", `unknown capabilityPolicy field "${key}"`);
+    }
+  }
+  const capabilities: Partial<Record<ToolCapability, CapabilityAction>> = {};
+  if (policy.capabilities !== undefined) {
+    if (
+      policy.capabilities === null ||
+      typeof policy.capabilities !== "object" ||
+      Array.isArray(policy.capabilities)
+    ) {
+      throw new ToolError("INVALID_POLICY", "capabilityPolicy.capabilities must be an object");
+    }
+    for (const [capability, action] of Object.entries(policy.capabilities)) {
+      if (!CAPABILITIES.includes(capability as ToolCapability)) {
+        throw new ToolError("INVALID_POLICY", `unknown capability "${capability}" in policy`);
+      }
+      if (!CAPABILITY_ACTIONS.includes(action as CapabilityAction)) {
+        throw new ToolError(
+          "INVALID_POLICY",
+          `capability "${capability}" action must be allow, deny, or requireApproval`,
+        );
+      }
+      capabilities[capability as ToolCapability] = action as CapabilityAction;
+    }
+  }
+  const tools: Record<string, CapabilityAction> = {};
+  if (policy.tools !== undefined) {
+    if (policy.tools === null || typeof policy.tools !== "object" || Array.isArray(policy.tools)) {
+      throw new ToolError("INVALID_POLICY", "capabilityPolicy.tools must be an object");
+    }
+    for (const [toolName, action] of Object.entries(policy.tools)) {
+      if (toolName.length === 0) {
+        throw new ToolError("INVALID_POLICY", "capabilityPolicy.tools keys must be non-empty");
+      }
+      if (!CAPABILITY_ACTIONS.includes(action as CapabilityAction)) {
+        throw new ToolError(
+          "INVALID_POLICY",
+          `tool "${toolName}" action must be allow, deny, or requireApproval`,
+        );
+      }
+      tools[toolName] = action as CapabilityAction;
+    }
+  }
+  return { capabilities, tools };
+}
+
 export class ToolCallSandbox {
   private readonly tools = new Map<string, ToolDefinition>();
   private readonly sessions = new Map<string, SessionState>();
@@ -249,6 +434,9 @@ export class ToolCallSandbox {
   private readonly auditCapacity: number;
   private readonly now: () => number;
   private readonly defaultSessionBudget?: SessionBudget;
+  private readonly capabilityPolicy?: CapabilityPolicy;
+  private readonly approver: Approver | undefined;
+  private readonly approvalTimeoutMs: number;
 
   constructor(options: SandboxOptions = {}) {
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 5_000;
@@ -258,6 +446,17 @@ export class ToolCallSandbox {
     this.now = options.now ?? Date.now;
     if (options.sessionBudget !== undefined) {
       this.defaultSessionBudget = validateSessionBudget(options.sessionBudget);
+    }
+    if (options.capabilityPolicy !== undefined) {
+      this.capabilityPolicy = validateCapabilityPolicy(options.capabilityPolicy);
+    }
+    if (options.approver !== undefined && typeof options.approver !== "function") {
+      throw new ToolError("INVALID_OPTION", "approver must be a function");
+    }
+    this.approver = options.approver;
+    this.approvalTimeoutMs = options.approvalTimeoutMs ?? 30_000;
+    if (!Number.isFinite(this.approvalTimeoutMs) || this.approvalTimeoutMs <= 0) {
+      throw new ToolError("INVALID_OPTION", "approvalTimeoutMs must be a finite number > 0");
     }
     if (this.maxConcurrent < 1) throw new ToolError("INVALID_OPTION", "maxConcurrent must be >= 1");
     if (this.auditCapacity < 1) throw new ToolError("INVALID_OPTION", "auditCapacity must be >= 1");
@@ -274,16 +473,52 @@ export class ToolCallSandbox {
     if (this.tools.has(tool.name)) {
       throw new ToolError("DUPLICATE_TOOL", `tool "${tool.name}" is already registered`);
     }
-    this.tools.set(tool.name, tool);
+    // Store a defensive copy with normalized capabilities: later
+    // mutation of the caller's array cannot reclassify the tool.
+    this.tools.set(tool.name, {
+      ...tool,
+      capabilities: normalizeCapabilities(tool.capabilities, tool.name),
+    });
   }
 
-  listTools(): Array<{ name: string; description: string; inputSchema: Schema; costUnits: number }> {
-    return [...this.tools.values()].map(({ name, description, inputSchema, costUnits }) => ({
-      name,
-      description,
-      inputSchema,
-      costUnits: costUnits ?? 1,
-    }));
+  listTools(): Array<{
+    name: string;
+    description: string;
+    inputSchema: Schema;
+    costUnits: number;
+    capabilities: ToolCapability[];
+  }> {
+    return [...this.tools.values()].map(
+      ({ name, description, inputSchema, costUnits, capabilities }) => ({
+        name,
+        description,
+        inputSchema,
+        costUnits: costUnits ?? 1,
+        capabilities: [...(capabilities ?? ["destructive"])],
+      }),
+    );
+  }
+
+  /** The capability gate is opt-in: policy or approver enables it. */
+  private get capabilityGateEnabled(): boolean {
+    return this.capabilityPolicy !== undefined || this.approver !== undefined;
+  }
+
+  private effectiveAction(tool: ToolDefinition): CapabilityAction {
+    const capabilities = tool.capabilities ?? ["destructive"];
+    let action: CapabilityAction = "allow";
+    const consider = (candidate: CapabilityAction): void => {
+      if (ACTION_STRICTNESS[candidate] > ACTION_STRICTNESS[action]) action = candidate;
+    };
+    for (const capability of capabilities) {
+      consider(
+        this.capabilityPolicy?.capabilities?.[capability] ??
+          DEFAULT_CAPABILITY_ACTIONS[capability],
+      );
+    }
+    const perTool = this.capabilityPolicy?.tools?.[tool.name];
+    if (perTool !== undefined) consider(perTool);
+    return action;
   }
 
   /**
@@ -391,6 +626,10 @@ export class ToolCallSandbox {
     return this.audit.map((entry) => ({
       ...entry,
       ...(entry.budget !== undefined ? { budget: { ...entry.budget } } : {}),
+      ...(entry.capabilities !== undefined ? { capabilities: [...entry.capabilities] } : {}),
+      ...(entry.approval !== undefined
+        ? { approval: { ...entry.approval, capabilities: [...entry.approval.capabilities] } }
+        : {}),
     }));
   }
 
@@ -416,7 +655,14 @@ export class ToolCallSandbox {
     args: unknown,
     partial: Omit<
       ExecutionResult,
-      "tool" | "durationMs" | "auditSeq" | "sessionId" | "budget" | "budgetDimension"
+      | "tool"
+      | "durationMs"
+      | "auditSeq"
+      | "sessionId"
+      | "budget"
+      | "budgetDimension"
+      | "capabilities"
+      | "approval"
     >,
     budgetCtx?: {
       sessionId: string;
@@ -424,6 +670,7 @@ export class ToolCallSandbox {
       charged?: { calls: number; outputBytes: number; costUnits: number };
       exhaustedDimension?: BudgetDimension;
     },
+    capabilityCtx?: { capabilities: ToolCapability[]; approval?: ApprovalAudit },
   ): ExecutionResult {
     const durationMs = Math.max(0, this.now() - startedAt);
     const entry = this.record({
@@ -444,6 +691,19 @@ export class ToolCallSandbox {
             ),
           }
         : {}),
+      ...(capabilityCtx !== undefined
+        ? {
+            capabilities: [...capabilityCtx.capabilities],
+            ...(capabilityCtx.approval !== undefined
+              ? {
+                  approval: {
+                    ...capabilityCtx.approval,
+                    capabilities: [...capabilityCtx.approval.capabilities],
+                  },
+                }
+              : {}),
+          }
+        : {}),
     });
     return {
       ...partial,
@@ -456,6 +716,19 @@ export class ToolCallSandbox {
         : {}),
       ...(budgetCtx?.exhaustedDimension !== undefined
         ? { budgetDimension: budgetCtx.exhaustedDimension }
+        : {}),
+      ...(capabilityCtx !== undefined
+        ? {
+            capabilities: [...capabilityCtx.capabilities],
+            ...(capabilityCtx.approval !== undefined
+              ? {
+                  approval: {
+                    ...capabilityCtx.approval,
+                    capabilities: [...capabilityCtx.approval.capabilities],
+                  },
+                }
+              : {}),
+          }
         : {}),
     };
   }
@@ -511,7 +784,148 @@ export class ToolCallSandbox {
       );
     }
 
-    // Gate 3: session budget. Checked before execution, never after:
+    // Gate 3: capability policy and human approval. Runs after
+    // validation (the approver only sees well-formed calls) and
+    // before budget reservation and the concurrency slot, so a
+    // denied or unapproved call charges nothing and holds no slot
+    // while a human decides. Every non-allow outcome fails closed:
+    // policy deny, approval refused, approval timeout, approver
+    // error, malformed verdict, and requireApproval with no
+    // approver configured all keep the handler from running.
+    const capabilities = tool.capabilities ?? ["destructive"];
+    let capabilityCtx:
+      | { capabilities: ToolCapability[]; approval?: ApprovalAudit }
+      | undefined = this.capabilityGateEnabled ? { capabilities } : undefined;
+    if (capabilityCtx !== undefined) {
+      const action = this.effectiveAction(tool);
+      if (action !== "allow") {
+        const argsHash = hashArgs(args);
+        const auditBase = { action, capabilities, argsHash };
+        const denyWith = (
+          outcome: ApprovalAudit["outcome"],
+          errorCode: string,
+          errorMessage: string,
+          extra?: { approver?: string; reason?: string },
+        ): ExecutionResult =>
+          this.finish(
+            startedAt,
+            name,
+            args,
+            {
+              ok: false,
+              decision: "deny",
+              truncated: false,
+              outputBytes: 0,
+              errorCode,
+              errorMessage,
+            },
+            zeroCtx,
+            {
+              capabilities,
+              approval: {
+                ...auditBase,
+                outcome,
+                ...(extra?.approver !== undefined ? { approver: extra.approver } : {}),
+                ...(extra?.reason !== undefined ? { reason: extra.reason } : {}),
+                decidedAt: new Date(this.now()).toISOString(),
+              },
+            },
+          );
+        if (action === "deny") {
+          return denyWith(
+            "denied",
+            "CAPABILITY_DENIED",
+            `tool "${name}" (${capabilities.join(", ")}) is denied by capability policy`,
+          );
+        }
+        if (this.approver === undefined) {
+          return denyWith(
+            "unavailable",
+            "APPROVAL_UNAVAILABLE",
+            `tool "${name}" (${capabilities.join(", ")}) requires approval but no approver is configured`,
+          );
+        }
+        const request: ApprovalRequest = {
+          tool: name,
+          argsHash,
+          capabilities: [...capabilities],
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          requestedAt: new Date(this.now()).toISOString(),
+        };
+        const approver = this.approver;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let decision: ApprovalDecision;
+        try {
+          const approvalPromise = Promise.resolve().then(() => approver(request));
+          // A verdict that arrives after the timeout must not surface
+          // as an unhandled rejection; the timeout verdict stands.
+          approvalPromise.catch(() => undefined);
+          decision = await Promise.race([
+            approvalPromise,
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => reject(TIMEOUT_MARKER), this.approvalTimeoutMs);
+            }),
+          ]);
+        } catch (err) {
+          if (err === TIMEOUT_MARKER) {
+            return denyWith(
+              "timeout",
+              "APPROVAL_TIMEOUT",
+              `approval for tool "${name}" timed out after ${this.approvalTimeoutMs}ms; not executed`,
+            );
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          return denyWith(
+            "error",
+            "APPROVAL_ERROR",
+            `approver for tool "${name}" failed (${message}); not executed`,
+            { reason: message },
+          );
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+        const malformed =
+          typeof decision !== "boolean" &&
+          (decision === null ||
+            typeof decision !== "object" ||
+            typeof decision.approved !== "boolean" ||
+            (decision.approver !== undefined && typeof decision.approver !== "string") ||
+            (decision.reason !== undefined && typeof decision.reason !== "string"));
+        if (malformed) {
+          return denyWith(
+            "error",
+            "APPROVAL_ERROR",
+            `approver for tool "${name}" returned a malformed verdict; not executed`,
+          );
+        }
+        const approved = typeof decision === "boolean" ? decision : decision.approved;
+        const approverName = typeof decision === "boolean" ? undefined : decision.approver;
+        const reason = typeof decision === "boolean" ? undefined : decision.reason;
+        if (!approved) {
+          return denyWith(
+            "denied",
+            "APPROVAL_DENIED",
+            `approval denied for tool "${name}" (${capabilities.join(", ")}); not executed`,
+            {
+              ...(approverName !== undefined ? { approver: approverName } : {}),
+              ...(reason !== undefined ? { reason } : {}),
+            },
+          );
+        }
+        capabilityCtx = {
+          capabilities,
+          approval: {
+            ...auditBase,
+            outcome: "approved",
+            ...(approverName !== undefined ? { approver: approverName } : {}),
+            ...(reason !== undefined ? { reason } : {}),
+            decidedAt: new Date(this.now()).toISOString(),
+          },
+        };
+      }
+    }
+
+    // Gate 4: session budget. Checked before execution, never after:
     // an over-budget call is denied by dimension and its handler does
     // not run. Calls and cost are known up front; bytes are enforced
     // against settled plus reserved bytes, with the reservation below
@@ -530,6 +944,7 @@ export class ToolCallSandbox {
           errorMessage: `session "${sessionId}" is not open`,
         },
         { sessionId },
+        capabilityCtx,
       );
     }
     const costUnits = tool.costUnits ?? 1;
@@ -567,11 +982,12 @@ export class ToolCallSandbox {
             errorMessage: exhaustedMessage,
           },
           { sessionId, state: sessionState, exhaustedDimension: exhausted },
+          capabilityCtx,
         );
       }
     }
 
-    // Gate 4: concurrency cap. Excess calls are denied, not queued,
+    // Gate 5: concurrency cap. Excess calls are denied, not queued,
     // so a burst cannot build up unbounded pending work.
     if (this.active >= this.maxConcurrent) {
       return this.finish(
@@ -587,6 +1003,7 @@ export class ToolCallSandbox {
           errorMessage: `concurrency limit of ${this.maxConcurrent} reached`,
         },
         zeroCtx,
+        capabilityCtx,
       );
     }
 
@@ -672,6 +1089,7 @@ export class ToolCallSandbox {
               errorMessage: `tool "${name}" exceeded its ${timeoutMs}ms timeout`,
             },
             executedCtx(0),
+            capabilityCtx,
           );
         }
         const code = err instanceof ToolError ? err.code : "TOOL_ERROR";
@@ -689,12 +1107,13 @@ export class ToolCallSandbox {
             errorMessage: message,
           },
           executedCtx(0),
+          capabilityCtx,
         );
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
 
-      // Gate 6: serialize and bound the output. In a session the
+      // Gate 7: serialize and bound the output. In a session the
       // effective cap is the remaining byte allowance, so delivered
       // bytes can never push the session over its byte budget.
       let text: string;
@@ -720,6 +1139,7 @@ export class ToolCallSandbox {
               errorMessage: `tool "${name}" returned output that is not JSON-serializable`,
             },
             executedCtx(0),
+            capabilityCtx,
           );
         }
       }
@@ -747,6 +1167,7 @@ export class ToolCallSandbox {
           outputBytes,
         },
         executedCtx(deliveredBytes),
+        capabilityCtx,
       );
     } finally {
       // Safety net for unexpected throws: never leak a byte reservation.
