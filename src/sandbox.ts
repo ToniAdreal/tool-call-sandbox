@@ -1,5 +1,14 @@
 import { createHash } from "node:crypto";
 import { validate, type Schema, type ValidationIssue } from "./validate.js";
+import {
+  emptyRedactionSummary,
+  mergeRedactionSummaries,
+  redactSecrets,
+  type RedactionMode,
+  type RedactionSummary,
+} from "./redact.js";
+
+export type { RedactionCategory, RedactionMode, RedactionSummary } from "./redact.js";
 
 /**
  * In-process tool-call sandbox for LLM agents.
@@ -14,7 +23,11 @@ import { validate, type Schema, type ValidationIssue } from "./validate.js";
  *                   are checked and reserved before anything executes
  *   5. concurrency — a hard cap on simultaneous executions
  *   6. timeout    — a per-call deadline, propagated via AbortSignal
- *   7. output cap — serialized output is truncated to a byte budget
+ *   7. redaction  — secrets are scrubbed from output, error
+ *                   messages, and audit free text (strict by
+ *                   default; a tool may explicitly opt out, and
+ *                   the opt-out itself is written to the audit log)
+ *   8. output cap — serialized output is truncated to a byte budget
  *
  * Every call, allowed or not, produces an audit entry. The audit log
  * stores a SHA-256 hash of the canonicalized arguments, never the
@@ -123,6 +136,13 @@ export interface ToolDefinition {
    * Omit only for tools that should be treated as destructive.
    */
   capabilities?: ToolCapability[];
+  /**
+   * Secret-redaction mode for this tool's output, error messages,
+   * and audit text. Defaults to the sandbox mode (`strict` unless
+   * configured otherwise). `"off"` must be declared explicitly and
+   * is recorded on every audit entry for the tool.
+   */
+  redaction?: RedactionMode;
   handler: ToolHandler;
 }
 
@@ -192,6 +212,13 @@ export interface SandboxOptions {
   approver?: Approver;
   /** How long to wait for approval before failing closed. Default 30s. */
   approvalTimeoutMs?: number;
+  /**
+   * Default secret-redaction mode. `strict` (the default) scrubs
+   * credential shapes and high-entropy tokens from tool output,
+   * error messages, and audit free text before they reach the
+   * model or the log. Per-tool `redaction` overrides this.
+   */
+  redaction?: RedactionMode;
 }
 
 export interface ExecuteOptions {
@@ -219,6 +246,8 @@ export interface AuditEntry {
   capabilities?: ToolCapability[];
   /** Approval record, present when policy denied or required approval. */
   approval?: ApprovalAudit;
+  /** Redaction mode and counts for this call; never the values. */
+  redactions: RedactionSummary;
 }
 
 export interface ExecutionResult {
@@ -245,6 +274,8 @@ export interface ExecutionResult {
   capabilities?: ToolCapability[];
   /** Approval record, present when policy denied or required approval. */
   approval?: ApprovalAudit;
+  /** Redaction mode and counts for this call; never the values. */
+  redactions: RedactionSummary;
 }
 
 export class ToolError extends Error {
@@ -437,6 +468,7 @@ export class ToolCallSandbox {
   private readonly capabilityPolicy?: CapabilityPolicy;
   private readonly approver: Approver | undefined;
   private readonly approvalTimeoutMs: number;
+  private readonly redactionMode: RedactionMode;
 
   constructor(options: SandboxOptions = {}) {
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 5_000;
@@ -458,6 +490,14 @@ export class ToolCallSandbox {
     if (!Number.isFinite(this.approvalTimeoutMs) || this.approvalTimeoutMs <= 0) {
       throw new ToolError("INVALID_OPTION", "approvalTimeoutMs must be a finite number > 0");
     }
+    if (
+      options.redaction !== undefined &&
+      options.redaction !== "strict" &&
+      options.redaction !== "off"
+    ) {
+      throw new ToolError("INVALID_OPTION", 'redaction must be "strict" or "off"');
+    }
+    this.redactionMode = options.redaction ?? "strict";
     if (this.maxConcurrent < 1) throw new ToolError("INVALID_OPTION", "maxConcurrent must be >= 1");
     if (this.auditCapacity < 1) throw new ToolError("INVALID_OPTION", "auditCapacity must be >= 1");
   }
@@ -469,6 +509,16 @@ export class ToolCallSandbox {
       (!Number.isFinite(tool.costUnits) || tool.costUnits < 0)
     ) {
       throw new ToolError("INVALID_TOOL", "costUnits must be a finite non-negative number");
+    }
+    if (
+      tool.redaction !== undefined &&
+      tool.redaction !== "strict" &&
+      tool.redaction !== "off"
+    ) {
+      throw new ToolError(
+        "INVALID_TOOL",
+        `tool "${tool.name}" redaction must be "strict" or "off"`,
+      );
     }
     if (this.tools.has(tool.name)) {
       throw new ToolError("DUPLICATE_TOOL", `tool "${tool.name}" is already registered`);
@@ -487,14 +537,16 @@ export class ToolCallSandbox {
     inputSchema: Schema;
     costUnits: number;
     capabilities: ToolCapability[];
+    redaction: RedactionMode;
   }> {
     return [...this.tools.values()].map(
-      ({ name, description, inputSchema, costUnits, capabilities }) => ({
+      ({ name, description, inputSchema, costUnits, capabilities, redaction }) => ({
         name,
         description,
         inputSchema,
         costUnits: costUnits ?? 1,
         capabilities: [...(capabilities ?? ["destructive"])],
+        redaction: redaction ?? this.redactionMode,
       }),
     );
   }
@@ -630,6 +682,7 @@ export class ToolCallSandbox {
       ...(entry.approval !== undefined
         ? { approval: { ...entry.approval, capabilities: [...entry.approval.capabilities] } }
         : {}),
+      redactions: { ...entry.redactions, byCategory: { ...entry.redactions.byCategory } },
     }));
   }
 
@@ -649,6 +702,15 @@ export class ToolCallSandbox {
     return full;
   }
 
+  /**
+   * Effective redaction mode for a call: the tool's explicit
+   * declaration wins over the sandbox default. Unregistered names
+   * use the sandbox default.
+   */
+  private redactionModeFor(tool: string): RedactionMode {
+    return this.tools.get(tool)?.redaction ?? this.redactionMode;
+  }
+
   private finish(
     startedAt: number,
     tool: string,
@@ -663,6 +725,7 @@ export class ToolCallSandbox {
       | "budgetDimension"
       | "capabilities"
       | "approval"
+      | "redactions"
     >,
     budgetCtx?: {
       sessionId: string;
@@ -671,7 +734,54 @@ export class ToolCallSandbox {
       exhaustedDimension?: BudgetDimension;
     },
     capabilityCtx?: { capabilities: ToolCapability[]; approval?: ApprovalAudit },
+    outputRedactions?: RedactionSummary,
   ): ExecutionResult {
+    // Redaction, final pass: output was scrubbed before truncation
+    // (its counts arrive as outputRedactions); here the remaining
+    // free-text surfaces are scrubbed in one place so no verdict
+    // path can leak — the error message and validation issues the
+    // caller sees, and the approver/reason text written to the
+    // audit log. Mode "off" is an explicit declaration and is
+    // recorded as such on the entry.
+    const mode = this.redactionModeFor(tool);
+    const redactions = emptyRedactionSummary(mode);
+    if (outputRedactions !== undefined) {
+      mergeRedactionSummaries(redactions, outputRedactions);
+    }
+    const scrub = (text: string): string => {
+      if (mode === "off") return text;
+      const result = redactSecrets(text);
+      mergeRedactionSummaries(redactions, result.summary);
+      return result.text;
+    };
+    const cleanPartial = {
+      ...partial,
+      ...(partial.errorMessage !== undefined
+        ? { errorMessage: scrub(partial.errorMessage) }
+        : {}),
+      ...(partial.validationIssues !== undefined
+        ? {
+            validationIssues: partial.validationIssues.map((issue) => ({
+              ...issue,
+              path: scrub(issue.path),
+              message: scrub(issue.message),
+            })),
+          }
+        : {}),
+    };
+    const cleanApproval =
+      capabilityCtx?.approval !== undefined
+        ? {
+            ...capabilityCtx.approval,
+            capabilities: [...capabilityCtx.approval.capabilities],
+            ...(capabilityCtx.approval.approver !== undefined
+              ? { approver: scrub(capabilityCtx.approval.approver) }
+              : {}),
+            ...(capabilityCtx.approval.reason !== undefined
+              ? { reason: scrub(capabilityCtx.approval.reason) }
+              : {}),
+          }
+        : undefined;
     const durationMs = Math.max(0, this.now() - startedAt);
     const entry = this.record({
       tool,
@@ -694,19 +804,13 @@ export class ToolCallSandbox {
       ...(capabilityCtx !== undefined
         ? {
             capabilities: [...capabilityCtx.capabilities],
-            ...(capabilityCtx.approval !== undefined
-              ? {
-                  approval: {
-                    ...capabilityCtx.approval,
-                    capabilities: [...capabilityCtx.approval.capabilities],
-                  },
-                }
-              : {}),
+            ...(cleanApproval !== undefined ? { approval: cleanApproval } : {}),
           }
         : {}),
+      redactions: { ...redactions, byCategory: { ...redactions.byCategory } },
     });
     return {
-      ...partial,
+      ...cleanPartial,
       tool,
       durationMs,
       auditSeq: entry.seq,
@@ -720,16 +824,17 @@ export class ToolCallSandbox {
       ...(capabilityCtx !== undefined
         ? {
             capabilities: [...capabilityCtx.capabilities],
-            ...(capabilityCtx.approval !== undefined
+            ...(cleanApproval !== undefined
               ? {
                   approval: {
-                    ...capabilityCtx.approval,
-                    capabilities: [...capabilityCtx.approval.capabilities],
+                    ...cleanApproval,
+                    capabilities: [...cleanApproval.capabilities],
                   },
                 }
               : {}),
           }
         : {}),
+      redactions: { ...redactions, byCategory: { ...redactions.byCategory } },
     };
   }
 
@@ -1113,7 +1218,7 @@ export class ToolCallSandbox {
         if (timer !== undefined) clearTimeout(timer);
       }
 
-      // Gate 7: serialize and bound the output. In a session the
+      // Serialize and bound the output. In a session the
       // effective cap is the remaining byte allowance, so delivered
       // bytes can never push the session over its byte budget.
       let text: string;
@@ -1144,6 +1249,16 @@ export class ToolCallSandbox {
         }
       }
 
+      // Gate 7: redact before the output cap, so byte accounting
+      // and truncation operate on the text actually delivered and
+      // a secret can never survive in a truncated prefix.
+      let outputRedactions: RedactionSummary | undefined;
+      if (this.redactionModeFor(name) === "strict") {
+        const scrubbed = redactSecrets(text);
+        text = scrubbed.text;
+        outputRedactions = scrubbed.summary;
+      }
+
       const bytes = Buffer.from(text, "utf8");
       const outputBytes = bytes.length;
       let truncated = false;
@@ -1168,6 +1283,7 @@ export class ToolCallSandbox {
         },
         executedCtx(deliveredBytes),
         capabilityCtx,
+        outputRedactions,
       );
     } finally {
       // Safety net for unexpected throws: never leak a byte reservation.

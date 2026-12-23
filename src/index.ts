@@ -24,6 +24,13 @@ export {
   type ToolHandler,
 } from "./sandbox.js";
 export {
+  redactSecrets,
+  type RedactionCategory,
+  type RedactionMode,
+  type RedactionResult,
+  type RedactionSummary,
+} from "./redact.js";
+export {
   validate,
   type Schema,
   type SchemaType,
