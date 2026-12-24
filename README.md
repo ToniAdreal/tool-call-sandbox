@@ -1,6 +1,6 @@
 # tool-call-sandbox
 
-A zero-dependency TypeScript sandbox for LLM agent tool calls: allowlisted tools, schema-validated arguments, capability policy with human approval gates, session-level tool-call budgets, secret redaction, per-call timeouts, bounded output, and a complete audit trail of every execution attempt.
+A zero-dependency TypeScript sandbox for LLM agent tool calls: allowlisted tools, schema-validated arguments, capability policy with human approval gates, session-level tool-call budgets, dry-run planning, secret redaction, per-call timeouts, bounded output, and a complete audit trail of every execution attempt.
 
 Node ≥ 20. No runtime dependencies.
 
@@ -23,7 +23,7 @@ Every call — allowed, denied, timed out, or errored — produces an audit entr
 
 ```bash
 npm install
-npm test     # 87 tests
+npm test     # 102 tests
 npm run demo
 ```
 
@@ -131,6 +131,36 @@ Semantics, precisely:
 - **Everything fails closed.** Policy `deny` (`CAPABILITY_DENIED`), refused approval (`APPROVAL_DENIED`), approval timeout (`APPROVAL_TIMEOUT`, a late verdict does not execute), approver throwing or returning a malformed verdict (`APPROVAL_ERROR`), and `requireApproval` with no approver configured (`APPROVAL_UNAVAILABLE`) all keep the handler from running.
 - **Decisions are audited.** The audit entry and the result carry the effective `capabilities` and, when policy denied or approval was required, an `approval` record: action, outcome, approver identity, reason, argument hash, and decision time — in the same audit chain as the execution itself.
 
+## Dry-run planning
+
+An approver asked to bless a batch of tool calls should see what the batch would do before anything runs: which calls policy would deny, which need their approval, and what the batch would charge the session. `plan()` previews exactly that, with zero side effects:
+
+```ts
+const preview = sandbox.plan(
+  [
+    { tool: "lookup_order", args: { orderId: "ord_1" } },
+    { tool: "delete_record", args: { id: "rec-1" } },
+    { tool: "shell", args: { command: "cat /etc/passwd" } },
+  ],
+  { sessionId: "run-42" }, // batch default; a call may name its own session
+);
+// preview.entries[i]: { verdict: "allow" | "deny" | "needs-approval",
+//   reason, errorCode?, capabilities?, needsApproval, approvalAvailable?,
+//   estimated: { calls, costUnits, outputBytesCap }, projectedBudget? }
+// preview.summary: { total, allow, deny, needsApproval,
+//   estimatedCalls, estimatedCostUnits, estimatedOutputBytesCap }
+// preview.sessions: projected end-of-batch snapshot per session touched
+```
+
+Semantics, precisely:
+
+- **Same verdicts, shared code.** Planning runs the pre-execution gates in execution order — allowlist, argument validation, capability policy, session existence, session budget — and the budget verdict is the same shared function `execute` calls, fed simulated counters instead of real ones. Denials carry the same error codes execution would produce (`TOOL_NOT_ALLOWED`, `INVALID_ARGUMENTS`, `CAPABILITY_DENIED`, `SESSION_NOT_FOUND`, `BUDGET_EXHAUSTED` with `budgetDimension`).
+- **Zero side effects.** Handlers never run, the approver is never consulted, no session budget is charged, and no execution audit entry is written. Verdicts land in a separate plan audit log (`planAuditLog()` / `planAuditNdjson()`), every entry marked `kind: "plan"` with its own sequence, so a dry run can never be mistaken for an execution. Plan reasons and validation issues are secret-scrubbed like error messages, and the scrub is counted on the plan audit entry.
+- **`needs-approval` is a preview, not a prediction.** It means policy would hold the call for the approver; whether the human approves is not forecast. `approvalAvailable` says whether an approver is configured at all — when it is not, the reason names the `APPROVAL_UNAVAILABLE` fail-closed outcome execution would hit.
+- **Budget simulation is cumulative and worst-case on bytes.** The batch is simulated sequentially, assuming approvals are granted: each `allow` / `needs-approval` call consumes simulated calls and cost and reserves its full effective output cap (tightened to the session's remaining byte allowance), so a later call that would cross a limit previews as `BUDGET_EXHAUSTED`. Denials consume nothing. `estimated.outputBytesCap` is that worst-case cap; real delivered bytes can only be at or under it. `projectedBudget` and `preview.sessions` show where each session would land under those assumptions; real counters never move.
+- **A plan is a snapshot, not a promise.** Session usage, registry, or concurrency can change before the batch really runs. Concurrency is reported (`preview.concurrency: { active, maxConcurrent, saturated }`), not folded into verdicts: planning assumes sequential execution, so a saturated sandbox would still deny a call executed right now with `CONCURRENCY_LIMIT` even when its plan verdict is `allow`.
+- Malformed batch entries (no tool name, invalid `maxOutputBytes`) deny per call with `MALFORMED_CALL` without sinking the rest of the batch; a non-array batch throws `ToolError` `INVALID_PLAN`.
+
 ## Secret redaction
 
 Tools leak. A config dump, an upstream error echoing its auth header, a debug endpoint returning its own credentials — whatever a handler returns goes straight into the model's context and, via error messages and approval reasons, into logs. Redaction is on by default (`strict`):
@@ -177,6 +207,8 @@ Session budget (agent loop hits the wall):
 #11 calculator [demo-loop] -> deny BUDGET_EXHAUSTED (calls): session "demo-loop" call budget exhausted (3/3 calls used) | remaining calls=0 bytes=61 cost=0
 
 Capability policy (destructive tool needs a human):
+  plan delete_record -> needs-approval | estimated calls=1 cost=1 | records left=1, approvals asked=0
+  plan shell -> deny TOOL_NOT_ALLOWED | estimated calls=0 cost=0 | records left=1, approvals asked=0
   approval requested: delete_record [destructive] argsHash=c5e1b40b2dc9…
 #1 delete_record -> deny APPROVAL_DENIED: approval denied for tool "delete_record" (destructive); not executed | records left=1
   approval requested: delete_record [destructive] argsHash=c5e1b40b2dc9…
@@ -211,6 +243,7 @@ This is an in-process guardrail layer, not OS-level isolation:
 - The audit log is an in-memory bounded ring (default 1,000 entries). Ship `auditNdjson()` to your log pipeline if you need durability.
 - The approver is an injected callback; there is no built-in approval UI, queue, or identity system. `approver` names in the audit log are whatever your callback returns — authenticate the human in your own review surface. Capabilities are declarations by the tool author: a tool that declares `read` but secretly writes is lying to the policy, and the sandbox cannot detect that (same trust boundary as handlers themselves).
 - Redaction is shape-and-entropy heuristics, not complete DLP. A secret with an unusual shape, split across lines, or encoded (base64 of a key is just another high-entropy token only if it clears the guards) can pass. Treat it as a safety net for common leak paths; do not hand tools credentials they do not need.
+- A dry-run plan previews verdicts against current state; it does not reserve budget, hold approvals, or guarantee the same verdicts at execution time if state changes in between. Byte estimates are worst-case caps, not predicted output sizes.
 - Session budgets are in-process metering: counters live in this sandbox instance and reset with the process. `costUnits` is a declarative per-tool estimate declared by the tool author, not measured billing — a tool that secretly does expensive work still charges only its declared units. Budgets bound aggregate volume, not the cost of any single handler's internals.
 
 ## API
@@ -220,6 +253,8 @@ This is an in-process guardrail layer, not OS-level isolation:
 | `ToolCallSandbox` | Registry + gated execution + audit log. Options: `defaultTimeoutMs`, `defaultMaxOutputBytes`, `maxConcurrent`, `auditCapacity`, injectable `now` clock, default `sessionBudget`, `capabilityPolicy`, `approver`, `approvalTimeoutMs`, `redaction` (default `"strict"`). |
 | `sandbox.register(tool)` | Add a tool: `name`, `description`, `inputSchema`, optional `timeoutMs` / `maxOutputBytes` / `costUnits` (default 1) / `capabilities` (default `["destructive"]`) / `redaction` (`"strict"` default, `"off"` explicit and audited), `handler(args, { signal, tool, sessionId? })`. |
 | `sandbox.execute(name, args, opts?)` | Run one gated call. `opts` may carry `sessionId` to run inside a budgeted session. Returns `ExecutionResult` with `decision` (`allow` / `deny` / `timeout` / `error`), `output`, `truncated`, `errorCode`, `validationIssues`, `durationMs`, `auditSeq`, plus `budget` snapshot and `budgetDimension` for session calls, `capabilities` / `approval` when the capability gate is enabled, and `redactions` counts on every result. |
+| `sandbox.plan(calls, opts?)` | Dry-run a batch (`{ tool, args, sessionId?, maxOutputBytes? }[]`, batch-default `sessionId` in `opts`): per-call `allow` / `deny` / `needs-approval` verdicts with reasons, error codes, estimated charges, and projected session snapshots. Executes nothing, charges nothing, asks no approver. |
+| `sandbox.planAuditLog()` / `sandbox.planAuditNdjson()` | Dry-run verdicts (`kind: "plan"`, own sequence), separate from the execution audit log. |
 | `sandbox.openSession(id, budget?)` | Open an isolated budgeted session (`maxCalls` / `maxOutputBytes` / `maxCostUnits`, at least one). Returns the initial `BudgetSnapshot`. |
 | `sandbox.budgetSnapshot(id)` | Current usage and remaining quota, or `undefined` for an unknown session. |
 | `sandbox.resetSession(id)` | Zero a session's usage counters, keeping its limits. |
@@ -232,11 +267,11 @@ This is an in-process guardrail layer, not OS-level isolation:
 | `createHttpGetTool({ allowedHosts, fetchImpl? })` | Example tool: HTTP GET with a host allowlist enforced on the initial URL and every redirect. `fetchImpl` is injectable for tests. |
 | `ToolError` | Typed error with a stable `code`; handlers throw it to control their `errorCode`. |
 
-Error codes: `TOOL_NOT_ALLOWED`, `INVALID_ARGUMENTS`, `CAPABILITY_DENIED`, `APPROVAL_DENIED`, `APPROVAL_TIMEOUT`, `APPROVAL_UNAVAILABLE`, `APPROVAL_ERROR`, `BUDGET_EXHAUSTED` (with `budgetDimension`), `SESSION_NOT_FOUND`, `CONCURRENCY_LIMIT`, `TIMEOUT`, `OUTPUT_NOT_SERIALIZABLE`, plus tool-specific codes (`PATH_OUTSIDE_ROOT`, `HOST_NOT_ALLOWED`, `DIVISION_BY_ZERO`, …). Session management throws `ToolError` with `INVALID_BUDGET` / `INVALID_SESSION` / `SESSION_EXISTS` / `SESSION_NOT_FOUND` on misuse; invalid capability declarations throw `INVALID_TOOL` and invalid policy throws `INVALID_POLICY`.
+Error codes: `TOOL_NOT_ALLOWED`, `INVALID_ARGUMENTS`, `CAPABILITY_DENIED`, `APPROVAL_DENIED`, `APPROVAL_TIMEOUT`, `APPROVAL_UNAVAILABLE`, `APPROVAL_ERROR`, `BUDGET_EXHAUSTED` (with `budgetDimension`), `SESSION_NOT_FOUND`, `CONCURRENCY_LIMIT`, `MALFORMED_CALL` (plan entries; a non-array plan batch throws `INVALID_PLAN`), `TIMEOUT`, `OUTPUT_NOT_SERIALIZABLE`, plus tool-specific codes (`PATH_OUTSIDE_ROOT`, `HOST_NOT_ALLOWED`, `DIVISION_BY_ZERO`, …). Session management throws `ToolError` with `INVALID_BUDGET` / `INVALID_SESSION` / `SESSION_EXISTS` / `SESSION_NOT_FOUND` on misuse; invalid capability declarations throw `INVALID_TOOL` and invalid policy throws `INVALID_POLICY`.
 
 ## Tests
 
-87 tests cover the gates end to end: unregistered-tool denial, each validation failure class, timeout verdicts with and without signal cooperation, byte-exact truncation (including multi-byte UTF-8), the concurrency cap, audit completeness and canonical hashing, session budgets (each dimension's denial, exact-limit admission, over-budget handlers never running, session isolation and reset, audit recompute, atomic reservation under concurrency), capability policy (undeclared-as-destructive approval, deny/strictest-wins, approval refusal/timeout/error/malformed/unavailable all fail-closed with handlers never running, approval audit records, no budget charge on refusal), secret redaction (each credential shape, secret-named assignments counted once, entropy heuristic with UUID/hash exemptions, output/error/validation/approval surfaces, redaction before truncation, explicit off recorded in audit), and the three example tools' domain boundaries (path traversal, expression injection, redirect-to-attacker-host).
+102 tests cover the gates end to end: unregistered-tool denial, each validation failure class, timeout verdicts with and without signal cooperation, byte-exact truncation (including multi-byte UTF-8), the concurrency cap, audit completeness and canonical hashing, session budgets (each dimension's denial, exact-limit admission, over-budget handlers never running, session isolation and reset, audit recompute, atomic reservation under concurrency), capability policy (undeclared-as-destructive approval, deny/strictest-wins, approval refusal/timeout/error/malformed/unavailable all fail-closed with handlers never running, approval audit records, no budget charge on refusal), secret redaction (each credential shape, secret-named assignments counted once, entropy heuristic with UUID/hash exemptions, output/error/validation/approval surfaces, redaction before truncation, explicit off recorded in audit), dry-run planning (zero execution/charge/approval, verdict and error-code consistency with sequential execution, cumulative budget simulation per dimension, byte-cap tightening, separate plan audit, malformed entries, concurrency reporting), and the three example tools' domain boundaries (path traversal, expression injection, redirect-to-attacker-host).
 
 ## License
 

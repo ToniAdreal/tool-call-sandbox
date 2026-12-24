@@ -123,6 +123,22 @@ async function main(): Promise<void> {
       return `deleted ${String(args["id"])}`;
     },
   });
+  // Dry-run first: the approver sees the verdict and the estimated
+  // charge before anything executes. Planning runs no handler,
+  // asks no approver, and charges no budget.
+  const preview = guarded.plan([
+    { tool: "delete_record", args: { id: "rec-1" } },
+    { tool: "shell", args: { command: "cat /etc/passwd" } },
+  ]);
+  for (const entry of preview.entries) {
+    console.log(
+      `  plan ${entry.tool} -> ${entry.verdict}` +
+        (entry.errorCode !== undefined ? ` ${entry.errorCode}` : "") +
+        ` | estimated calls=${entry.estimated.calls} cost=${entry.estimated.costUnits}` +
+        ` | records left=${records.size}, approvals asked=${approvals}`,
+    );
+  }
+
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const result = await guarded.execute("delete_record", { id: "rec-1" });
     const shown =
@@ -137,6 +153,8 @@ async function main(): Promise<void> {
   console.log("\nAudit trail (NDJSON):");
   console.log(sandbox.auditNdjson());
   console.log(guarded.auditNdjson());
+  console.log("\nPlan audit trail (NDJSON, dry runs only):");
+  console.log(guarded.planAuditNdjson());
 }
 
 await main();

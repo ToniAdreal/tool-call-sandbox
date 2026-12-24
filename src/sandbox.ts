@@ -33,6 +33,12 @@ export type { RedactionCategory, RedactionMode, RedactionSummary } from "./redac
  * stores a SHA-256 hash of the canonicalized arguments, never the
  * argument values themselves.
  *
+ * `plan()` is the dry-run counterpart: it runs the same pre-execution
+ * verdicts (allowlist, validation, capability, session budget) over a
+ * batch without executing handlers, charging budgets, or asking the
+ * approver, so a human can preview a batch before approving it.
+ * Plan verdicts land in a separate, clearly marked plan audit log.
+ *
  * This is a guardrail layer, not OS isolation: it does not protect
  * against malicious code running in the same process. See README.
  */
@@ -278,6 +284,118 @@ export interface ExecutionResult {
   redactions: RedactionSummary;
 }
 
+
+/** One call in a dry-run batch for `plan()`. */
+export interface PlanCall {
+  tool: string;
+  args: unknown;
+  /** Session to preview against; overrides the batch-level session. */
+  sessionId?: string;
+  /** Per-call output byte cap override, as in `execute`. */
+  maxOutputBytes?: number;
+}
+
+export interface PlanOptions {
+  /** Default session for calls that do not name their own. */
+  sessionId?: string;
+}
+
+/**
+ * Dry-run verdict for one call. `needs-approval` means policy would
+ * hold the call for the approver; the approver is never consulted
+ * during planning, so approval itself is not predicted.
+ */
+export type PlanVerdict = "allow" | "deny" | "needs-approval";
+
+/** What executing a planned call would charge, if it runs. */
+export interface EstimatedBudget {
+  /** 1 for a call that would execute, 0 for a denial. */
+  calls: number;
+  /** Declared `costUnits` for a call that would execute, else 0. */
+  costUnits: number;
+  /**
+   * Worst-case delivered bytes: the effective output cap after
+   * tightening to the session's remaining byte allowance. Actual
+   * delivered bytes can only be at or under this.
+   */
+  outputBytesCap: number;
+}
+
+export interface PlanEntry {
+  index: number;
+  tool: string;
+  argsHash: string;
+  verdict: PlanVerdict;
+  /** Human-readable verdict reason (secret-scrubbed like errors). */
+  reason: string;
+  errorCode?: string;
+  validationIssues?: ValidationIssue[];
+  /** Effective capabilities, present when the capability gate is enabled. */
+  capabilities?: ToolCapability[];
+  /** True when policy would require approval before execution. */
+  needsApproval: boolean;
+  /** For needs-approval calls: whether an approver is configured. */
+  approvalAvailable?: boolean;
+  sessionId?: string;
+  /** Which dimension ran out, when errorCode is BUDGET_EXHAUSTED. */
+  budgetDimension?: BudgetDimension;
+  estimated: EstimatedBudget;
+  /**
+   * Projected session snapshot after this call, assuming every
+   * earlier planned call in the session executes (and approvals are
+   * granted) and delivers its full output cap. Session calls only.
+   */
+  projectedBudget?: BudgetSnapshot;
+  /** Sequence number in the plan audit log (not the execution log). */
+  auditSeq: number;
+}
+
+export interface PlanResult {
+  entries: PlanEntry[];
+  summary: {
+    total: number;
+    allow: number;
+    deny: number;
+    needsApproval: number;
+    estimatedCalls: number;
+    estimatedCostUnits: number;
+    estimatedOutputBytesCap: number;
+  };
+  /**
+   * Projected end-of-batch snapshot per session touched, under the
+   * same assumptions as `PlanEntry.projectedBudget`. Real session
+   * counters are never changed by planning.
+   */
+  sessions: BudgetSnapshot[];
+  /**
+   * Concurrency at plan time. Planning assumes sequential execution,
+   * so saturation is reported, not folded into per-call verdicts:
+   * a saturated sandbox would deny a call executed right now with
+   * CONCURRENCY_LIMIT even if its plan verdict is allow.
+   */
+  concurrency: { active: number; maxConcurrent: number; saturated: boolean };
+  plannedAt: string;
+}
+
+/**
+ * Plan audit entry: same shape discipline as `AuditEntry` (args hash,
+ * never values) but `kind: "plan"` and a separate sequence, so a
+ * dry run can never be mistaken for an execution in the logs.
+ */
+export interface PlanAuditEntry {
+  seq: number;
+  kind: "plan";
+  timestamp: string;
+  tool: string;
+  argsHash: string;
+  verdict: PlanVerdict;
+  errorCode?: string;
+  sessionId?: string;
+  capabilities?: ToolCapability[];
+  estimated: EstimatedBudget;
+  redactions: RedactionSummary;
+}
+
 export class ToolError extends Error {
   readonly code: string;
   constructor(code: string, message: string) {
@@ -456,7 +574,9 @@ export class ToolCallSandbox {
   private readonly tools = new Map<string, ToolDefinition>();
   private readonly sessions = new Map<string, SessionState>();
   private readonly audit: AuditEntry[] = [];
+  private readonly planAudit: PlanAuditEntry[] = [];
   private seq = 0;
+  private planSeq = 0;
   private active = 0;
 
   private readonly defaultTimeoutMs: number;
@@ -690,6 +810,20 @@ export class ToolCallSandbox {
     return this.audit.map((entry) => JSON.stringify(entry)).join("\n");
   }
 
+  /** Dry-run verdicts, in their own log; never mixed into `auditLog()`. */
+  planAuditLog(): PlanAuditEntry[] {
+    return this.planAudit.map((entry) => ({
+      ...entry,
+      ...(entry.capabilities !== undefined ? { capabilities: [...entry.capabilities] } : {}),
+      estimated: { ...entry.estimated },
+      redactions: { ...entry.redactions, byCategory: { ...entry.redactions.byCategory } },
+    }));
+  }
+
+  planAuditNdjson(): string {
+    return this.planAudit.map((entry) => JSON.stringify(entry)).join("\n");
+  }
+
   private record(entry: Omit<AuditEntry, "seq" | "timestamp">): AuditEntry {
     this.seq += 1;
     const full: AuditEntry = {
@@ -836,6 +970,43 @@ export class ToolCallSandbox {
         : {}),
       redactions: { ...redactions, byCategory: { ...redactions.byCategory } },
     };
+  }
+
+
+  /**
+   * The session-budget verdict, shared by `execute` (real counters)
+   * and `plan` (simulated counters) so a dry run can never drift
+   * from the gate it previews. `usedOutputBytes` includes in-flight
+   * or simulated reservations.
+   */
+  private budgetExhaustion(
+    budget: SessionBudget,
+    sessionId: string,
+    used: { calls: number; costUnits: number; outputBytes: number },
+    costUnits: number,
+  ): { dimension: BudgetDimension; message: string } | undefined {
+    if (budget.maxCalls !== undefined && used.calls + 1 > budget.maxCalls) {
+      return {
+        dimension: "calls",
+        message: `session "${sessionId}" call budget exhausted (${used.calls}/${budget.maxCalls} calls used)`,
+      };
+    }
+    if (
+      budget.maxCostUnits !== undefined &&
+      used.costUnits + costUnits > budget.maxCostUnits + COST_EPSILON
+    ) {
+      return {
+        dimension: "costUnits",
+        message: `session "${sessionId}" cost budget exhausted (${used.costUnits} + ${costUnits} would exceed ${budget.maxCostUnits} cost units)`,
+      };
+    }
+    if (budget.maxOutputBytes !== undefined && used.outputBytes >= budget.maxOutputBytes) {
+      return {
+        dimension: "outputBytes",
+        message: `session "${sessionId}" output byte budget exhausted (${used.outputBytes}/${budget.maxOutputBytes} bytes used)`,
+      };
+    }
+    return undefined;
   }
 
   async execute(name: string, args: unknown, options: ExecuteOptions = {}): Promise<ExecutionResult> {
@@ -1054,26 +1225,19 @@ export class ToolCallSandbox {
     }
     const costUnits = tool.costUnits ?? 1;
     if (sessionState !== undefined && sessionId !== undefined) {
-      const budget = sessionState.budget;
-      let exhausted: BudgetDimension | undefined;
-      let exhaustedMessage = "";
-      if (budget.maxCalls !== undefined && sessionState.usedCalls + 1 > budget.maxCalls) {
-        exhausted = "calls";
-        exhaustedMessage = `session "${sessionId}" call budget exhausted (${sessionState.usedCalls}/${budget.maxCalls} calls used)`;
-      } else if (
-        budget.maxCostUnits !== undefined &&
-        sessionState.usedCostUnits + costUnits > budget.maxCostUnits + COST_EPSILON
-      ) {
-        exhausted = "costUnits";
-        exhaustedMessage = `session "${sessionId}" cost budget exhausted (${sessionState.usedCostUnits} + ${costUnits} would exceed ${budget.maxCostUnits} cost units)`;
-      } else if (
-        budget.maxOutputBytes !== undefined &&
-        sessionState.usedOutputBytes + sessionState.reservedOutputBytes >= budget.maxOutputBytes
-      ) {
-        exhausted = "outputBytes";
-        exhaustedMessage = `session "${sessionId}" output byte budget exhausted (${sessionState.usedOutputBytes}/${budget.maxOutputBytes} bytes used)`;
-      }
-      if (exhausted !== undefined) {
+      const exhaustion = this.budgetExhaustion(
+        sessionState.budget,
+        sessionId,
+        {
+          calls: sessionState.usedCalls,
+          costUnits: sessionState.usedCostUnits,
+          outputBytes: sessionState.usedOutputBytes + sessionState.reservedOutputBytes,
+        },
+        costUnits,
+      );
+      if (exhaustion !== undefined) {
+        const exhausted = exhaustion.dimension;
+        const exhaustedMessage = exhaustion.message;
         return this.finish(
           startedAt,
           name,
@@ -1291,4 +1455,260 @@ export class ToolCallSandbox {
       this.active -= 1;
     }
   }
+  /**
+   * Dry-run a batch of tool calls: the full pre-execution verdict
+   * for each call, with zero side effects.
+   *
+   * Gates previewed, in the same order `execute` applies them:
+   * allowlist, argument validation, capability policy, session
+   * existence, and session budget (via the shared
+   * `budgetExhaustion` verdict). Handlers never run, the approver
+   * is never consulted, no budget is charged, and no execution
+   * audit entry is written; each verdict is recorded in the
+   * separate plan audit log (`planAuditLog()`), marked
+   * `kind: "plan"`.
+   *
+   * Budget simulation is cumulative across the batch and assumes
+   * sequential execution with every approval granted: an `allow`
+   * or `needs-approval` call consumes simulated calls/cost and
+   * reserves its full effective output cap, so a later call that
+   * would cross a limit previews as `BUDGET_EXHAUSTED` exactly as
+   * it would if the earlier calls really ran and delivered their
+   * caps. Denials consume nothing.
+   *
+   * A plan is a snapshot, not a promise: session usage, policy
+   * inputs, or concurrency can change before the batch really
+   * runs, and an approver can still refuse a `needs-approval`
+   * call. Concurrency is reported in the result, not folded into
+   * verdicts (planning assumes the batch runs sequentially).
+   */
+  plan(calls: PlanCall[], options: PlanOptions = {}): PlanResult {
+    if (!Array.isArray(calls)) {
+      throw new ToolError("INVALID_PLAN", "plan calls must be an array");
+    }
+    // Simulated per-session counters, seeded from real usage plus
+    // in-flight byte reservations; real state is never written.
+    interface Simulated {
+      state: SessionState;
+      usedCalls: number;
+      usedCostUnits: number;
+      usedOutputBytes: number;
+    }
+    const simulated = new Map<string, Simulated>();
+    const simulate = (sessionId: string, state: SessionState): Simulated => {
+      let sim = simulated.get(sessionId);
+      if (sim === undefined) {
+        sim = {
+          state,
+          usedCalls: state.usedCalls,
+          usedCostUnits: state.usedCostUnits,
+          usedOutputBytes: state.usedOutputBytes + state.reservedOutputBytes,
+        };
+        simulated.set(sessionId, sim);
+      }
+      return sim;
+    };
+    const projectedOf = (sessionId: string, sim: Simulated): BudgetSnapshot => {
+      const { budget } = sim.state;
+      return {
+        sessionId,
+        usedCalls: sim.usedCalls,
+        usedOutputBytes: sim.usedOutputBytes,
+        usedCostUnits: sim.usedCostUnits,
+        ...(budget.maxCalls !== undefined
+          ? { remainingCalls: Math.max(0, budget.maxCalls - sim.usedCalls) }
+          : {}),
+        ...(budget.maxOutputBytes !== undefined
+          ? { remainingOutputBytes: Math.max(0, budget.maxOutputBytes - sim.usedOutputBytes) }
+          : {}),
+        ...(budget.maxCostUnits !== undefined
+          ? { remainingCostUnits: Math.max(0, budget.maxCostUnits - sim.usedCostUnits) }
+          : {}),
+      };
+    };
+
+    const entries: PlanEntry[] = calls.map((call, index) => {
+      const malformed =
+        call === null ||
+        typeof call !== "object" ||
+        typeof call.tool !== "string" ||
+        call.tool.length === 0 ||
+        (call.maxOutputBytes !== undefined &&
+          (!Number.isInteger(call.maxOutputBytes) || call.maxOutputBytes < 0));
+      const toolName =
+        call !== null && typeof call === "object" && typeof call.tool === "string"
+          ? call.tool
+          : "";
+      const args = call !== null && typeof call === "object" ? call.args : undefined;
+      const sessionId =
+        call !== null && typeof call === "object" && call.sessionId !== undefined
+          ? call.sessionId
+          : options.sessionId;
+      const mode = this.redactionModeFor(toolName);
+      const redactions = emptyRedactionSummary(mode);
+      const scrub = (text: string): string => {
+        if (mode === "off") return text;
+        const result = redactSecrets(text);
+        mergeRedactionSummaries(redactions, result.summary);
+        return result.text;
+      };
+      const zero: EstimatedBudget = { calls: 0, costUnits: 0, outputBytesCap: 0 };
+
+      let verdict: PlanVerdict = "deny";
+      let reason = "";
+      let errorCode: string | undefined;
+      let validationIssues: ValidationIssue[] | undefined;
+      let capabilities: ToolCapability[] | undefined;
+      let needsApproval = false;
+      let approvalAvailable: boolean | undefined;
+      let budgetDimension: BudgetDimension | undefined;
+      let estimated: EstimatedBudget = zero;
+      let projectedBudget: BudgetSnapshot | undefined;
+
+      const tool = malformed ? undefined : this.tools.get(toolName);
+      if (malformed) {
+        errorCode = "MALFORMED_CALL";
+        reason = "plan entry must name a tool and carry a valid maxOutputBytes when set";
+      } else if (tool === undefined) {
+        errorCode = "TOOL_NOT_ALLOWED";
+        reason = `tool "${toolName}" is not registered`;
+      } else {
+        const issues = validate(args, tool.inputSchema);
+        if (issues.length > 0) {
+          errorCode = "INVALID_ARGUMENTS";
+          reason = `arguments failed validation (${issues.length} issue${issues.length === 1 ? "" : "s"})`;
+          validationIssues = issues.map((issue) => ({
+            ...issue,
+            path: scrub(issue.path),
+            message: scrub(issue.message),
+          }));
+        } else {
+          capabilities = this.capabilityGateEnabled
+            ? [...(tool.capabilities ?? ["destructive"])]
+            : undefined;
+          const action = this.capabilityGateEnabled ? this.effectiveAction(tool) : "allow";
+          if (action === "deny") {
+            errorCode = "CAPABILITY_DENIED";
+            reason = `tool "${toolName}" (${(tool.capabilities ?? ["destructive"]).join(", ")}) is denied by capability policy`;
+          } else {
+            needsApproval = action === "requireApproval";
+            if (needsApproval) approvalAvailable = this.approver !== undefined;
+            const costUnits = tool.costUnits ?? 1;
+            const requestedCap =
+              call.maxOutputBytes ?? tool.maxOutputBytes ?? this.defaultMaxOutputBytes;
+            if (sessionId !== undefined && !this.sessions.has(sessionId)) {
+              errorCode = "SESSION_NOT_FOUND";
+              reason = `session "${sessionId}" is not open`;
+            } else if (sessionId !== undefined) {
+              const state = this.sessions.get(sessionId) as SessionState;
+              const sim = simulate(sessionId, state);
+              const exhaustion = this.budgetExhaustion(
+                state.budget,
+                sessionId,
+                {
+                  calls: sim.usedCalls,
+                  costUnits: sim.usedCostUnits,
+                  outputBytes: sim.usedOutputBytes,
+                },
+                costUnits,
+              );
+              if (exhaustion !== undefined) {
+                errorCode = "BUDGET_EXHAUSTED";
+                budgetDimension = exhaustion.dimension;
+                reason = exhaustion.message;
+                projectedBudget = projectedOf(sessionId, sim);
+              } else {
+                const outputBytesCap =
+                  state.budget.maxOutputBytes !== undefined
+                    ? Math.min(
+                        requestedCap,
+                        Math.max(0, state.budget.maxOutputBytes - sim.usedOutputBytes),
+                      )
+                    : requestedCap;
+                estimated = { calls: 1, costUnits, outputBytesCap };
+                sim.usedCalls += 1;
+                sim.usedCostUnits += costUnits;
+                sim.usedOutputBytes += outputBytesCap;
+                projectedBudget = projectedOf(sessionId, sim);
+                verdict = needsApproval ? "needs-approval" : "allow";
+                reason = needsApproval
+                  ? `tool "${toolName}" requires approval before execution`
+                  : `tool "${toolName}" would execute`;
+              }
+            } else {
+              estimated = { calls: 1, costUnits, outputBytesCap: requestedCap };
+              verdict = needsApproval ? "needs-approval" : "allow";
+              reason = needsApproval
+                ? `tool "${toolName}" requires approval before execution`
+                : `tool "${toolName}" would execute`;
+            }
+            if (needsApproval && approvalAvailable === false && verdict === "needs-approval") {
+              reason += "; no approver is configured, so execution would fail closed with APPROVAL_UNAVAILABLE";
+            }
+          }
+        }
+      }
+
+      reason = scrub(reason);
+      this.planSeq += 1;
+      const auditEntry: PlanAuditEntry = {
+        seq: this.planSeq,
+        kind: "plan",
+        timestamp: new Date(this.now()).toISOString(),
+        tool: toolName,
+        argsHash: hashArgs(args),
+        verdict,
+        ...(errorCode !== undefined ? { errorCode } : {}),
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        ...(capabilities !== undefined ? { capabilities: [...capabilities] } : {}),
+        estimated: { ...estimated },
+        redactions: { ...redactions, byCategory: { ...redactions.byCategory } },
+      };
+      this.planAudit.push(auditEntry);
+      while (this.planAudit.length > this.auditCapacity) this.planAudit.shift();
+
+      return {
+        index,
+        tool: toolName,
+        argsHash: auditEntry.argsHash,
+        verdict,
+        reason,
+        ...(errorCode !== undefined ? { errorCode } : {}),
+        ...(validationIssues !== undefined ? { validationIssues } : {}),
+        ...(capabilities !== undefined ? { capabilities } : {}),
+        needsApproval,
+        ...(approvalAvailable !== undefined ? { approvalAvailable } : {}),
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        ...(budgetDimension !== undefined ? { budgetDimension } : {}),
+        estimated,
+        ...(projectedBudget !== undefined ? { projectedBudget } : {}),
+        auditSeq: auditEntry.seq,
+      };
+    });
+
+    const summary = {
+      total: entries.length,
+      allow: entries.filter((entry) => entry.verdict === "allow").length,
+      deny: entries.filter((entry) => entry.verdict === "deny").length,
+      needsApproval: entries.filter((entry) => entry.verdict === "needs-approval").length,
+      estimatedCalls: entries.reduce((sum, entry) => sum + entry.estimated.calls, 0),
+      estimatedCostUnits: entries.reduce((sum, entry) => sum + entry.estimated.costUnits, 0),
+      estimatedOutputBytesCap: entries.reduce(
+        (sum, entry) => sum + entry.estimated.outputBytesCap,
+        0,
+      ),
+    };
+    return {
+      entries,
+      summary,
+      sessions: [...simulated.entries()].map(([sessionId, sim]) => projectedOf(sessionId, sim)),
+      concurrency: {
+        active: this.active,
+        maxConcurrent: this.maxConcurrent,
+        saturated: this.active >= this.maxConcurrent,
+      },
+      plannedAt: new Date(this.now()).toISOString(),
+    };
+  }
+
 }
