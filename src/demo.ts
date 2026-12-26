@@ -1,7 +1,7 @@
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ToolCallSandbox } from "./sandbox.js";
+import { ToolCallSandbox, type ToolDefinition } from "./sandbox.js";
 import { createCalculatorTool, createReadFileTool } from "./tools.js";
 
 /**
@@ -149,6 +149,70 @@ async function main(): Promise<void> {
       `#${result.auditSeq} delete_record -> ${result.decision} ${shown} | records left=${records.size}`,
     );
   }
+
+  // Saga compensation rollback: reserve + charge succeed, shipping
+  // fails, so the completed steps are compensated in reverse order
+  // (refund, then release) through the same gates and audit log.
+  console.log("\nSaga compensation rollback (shipping fails, undo in reverse):");
+  const ledger: string[] = [];
+  const booking = new ToolCallSandbox();
+  const bookingTool = (name: string, apply: (id: string) => string): ToolDefinition => ({
+    name,
+    description: `${name} (demo booking tool)`,
+    capabilities: ["write"],
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      additionalProperties: false,
+      properties: { id: { type: "string" } },
+    },
+    handler: (args: Record<string, unknown>) => apply(args["id"] as string),
+  });
+  booking.register(bookingTool("reserve", (id) => (ledger.push(`reserved:${id}`), `reservation ${id}`)));
+  booking.register(bookingTool("release", (id) => (ledger.push(`released:${id}`), `released ${id}`)));
+  booking.register(bookingTool("charge", (id) => (ledger.push(`charged:${id}`), `charge ${id}`)));
+  booking.register(bookingTool("refund", (id) => (ledger.push(`refunded:${id}`), `refund ${id}`)));
+  booking.register({
+    name: "ship",
+    description: "Ship the box (carrier is down in this demo).",
+    capabilities: ["write"],
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      additionalProperties: false,
+      properties: { id: { type: "string" } },
+    },
+    handler: () => {
+      throw new Error("carrier cannot ship box-1");
+    },
+  });
+  const saga = await booking.executeSaga([
+    {
+      name: "reserve-room",
+      tool: "reserve",
+      args: { id: "room-1" },
+      compensate: { tool: "release", args: { id: "room-1" } },
+    },
+    {
+      name: "charge-card",
+      tool: "charge",
+      args: { id: "pay-1" },
+      compensate: { tool: "refund", args: { id: "pay-1" } },
+    },
+    { name: "ship-box", tool: "ship", args: { id: "box-1" } },
+  ]);
+  for (const step of saga.steps) {
+    console.log(
+      `  step ${step.name} -> ${step.result.decision}` +
+        (step.result.errorCode !== undefined ? ` ${step.result.errorCode}` : ""),
+    );
+  }
+  for (const compensation of saga.compensations) {
+    console.log(
+      `  compensate ${compensation.stepName} via ${compensation.tool} -> ${compensation.outcome}`,
+    );
+  }
+  console.log(`  saga status=${saga.status} | ledger=${ledger.join(", ")}`);
 
   console.log("\nAudit trail (NDJSON):");
   console.log(sandbox.auditNdjson());

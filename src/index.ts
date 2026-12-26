@@ -31,6 +31,16 @@ export {
   type ToolHandler,
 } from "./sandbox.js";
 export {
+  executeSaga,
+  type Compensation,
+  type SagaCompensationOutcome,
+  type SagaOptions,
+  type SagaResult,
+  type SagaStatus,
+  type SagaStep,
+  type SagaStepOutcome,
+} from "./saga.js";
+export {
   redactSecrets,
   type RedactionCategory,
   type RedactionMode,

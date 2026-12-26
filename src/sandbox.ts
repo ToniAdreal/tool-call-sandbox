@@ -7,6 +7,7 @@ import {
   type RedactionMode,
   type RedactionSummary,
 } from "./redact.js";
+import { executeSaga, type SagaOptions, type SagaResult, type SagaStep } from "./saga.js";
 
 export type { RedactionCategory, RedactionMode, RedactionSummary } from "./redact.js";
 
@@ -38,6 +39,10 @@ export type { RedactionCategory, RedactionMode, RedactionSummary } from "./redac
  * batch without executing handlers, charging budgets, or asking the
  * approver, so a human can preview a batch before approving it.
  * Plan verdicts land in a separate, clearly marked plan audit log.
+ *
+ * `executeSaga()` runs a multi-step workflow with compensation
+ * rollback: a failed step compensates the completed steps in
+ * reverse order, every call through the same gates and audit log.
  *
  * This is a guardrail layer, not OS isolation: it does not protect
  * against malicious code running in the same process. See README.
@@ -1711,4 +1716,16 @@ export class ToolCallSandbox {
     };
   }
 
+  /**
+   * Run a multi-step saga with compensation rollback: steps execute
+   * sequentially through the full gate pipeline, and if one fails,
+   * the completed steps are compensated in reverse order through
+   * the same pipeline. See `saga.ts` for the exact semantics —
+   * best-effort compensation by default, uncompensated steps
+   * reported by name, `rollback-incomplete` never dressed up as
+   * rolled back.
+   */
+  async executeSaga(steps: SagaStep[], options: SagaOptions = {}): Promise<SagaResult> {
+    return executeSaga(this, steps, options);
+  }
 }

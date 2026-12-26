@@ -1,6 +1,6 @@
 # tool-call-sandbox
 
-A zero-dependency TypeScript sandbox for LLM agent tool calls: allowlisted tools, schema-validated arguments, capability policy with human approval gates, session-level tool-call budgets, dry-run planning, secret redaction, per-call timeouts, bounded output, and a complete audit trail of every execution attempt.
+A zero-dependency TypeScript sandbox for LLM agent tool calls: allowlisted tools, schema-validated arguments, capability policy with human approval gates, session-level tool-call budgets, dry-run planning, saga compensation rollback, secret redaction, per-call timeouts, bounded output, and a complete audit trail of every execution attempt.
 
 Node ≥ 20. No runtime dependencies.
 
@@ -17,13 +17,13 @@ An LLM agent that can call tools is one prompt injection away from calling the w
 7. **Secret redaction** — credential shapes and high-entropy tokens are scrubbed from tool output, error messages, and audit free text before they reach the model's context or your logs. Strict by default; opting a tool out is explicit and itself audited.
 8. **Output cap** — serialized output is truncated to a byte budget and flagged `truncated`, so a tool cannot flood the model's context (or your logs) with megabytes of text.
 
-Every call — allowed, denied, timed out, or errored — produces an audit entry: sequence number, timestamp, tool name, a SHA-256 hash of the canonicalized arguments (never the argument values), the verdict, and the duration.
+Multi-step workflows get `executeSaga()`: steps run sequentially through the same gates, and a failed step compensates the completed steps in reverse order. Every call — allowed, denied, timed out, or errored — produces an audit entry: sequence number, timestamp, tool name, a SHA-256 hash of the canonicalized arguments (never the argument values), the verdict, and the duration.
 
 ## Quickstart
 
 ```bash
 npm install
-npm test     # 102 tests
+npm test     # 117 tests
 npm run demo
 ```
 
@@ -161,6 +161,45 @@ Semantics, precisely:
 - **A plan is a snapshot, not a promise.** Session usage, registry, or concurrency can change before the batch really runs. Concurrency is reported (`preview.concurrency: { active, maxConcurrent, saturated }`), not folded into verdicts: planning assumes sequential execution, so a saturated sandbox would still deny a call executed right now with `CONCURRENCY_LIMIT` even when its plan verdict is `allow`.
 - Malformed batch entries (no tool name, invalid `maxOutputBytes`) deny per call with `MALFORMED_CALL` without sinking the rest of the batch; a non-array batch throws `ToolError` `INVALID_PLAN`.
 
+## Saga compensation rollback
+
+An agent task is rarely one tool call: reserve inventory, charge a card, book shipping. If step three fails, steps one and two have already changed the world, and "the model will figure it out" is not a rollback strategy. `executeSaga()` runs steps sequentially through the sandbox; when a step fails, the completed steps are compensated in reverse order — the classic saga pattern, with the sandbox as the execution substrate:
+
+```ts
+const saga = await sandbox.executeSaga(
+  [
+    {
+      name: "reserve-room",
+      tool: "reserve",
+      args: { id: "room-1" },
+      compensate: { tool: "release", args: { id: "room-1" } },
+    },
+    {
+      name: "charge-card",
+      tool: "charge",
+      args: { id: "pay-1" },
+      // argsFrom derives compensation args from the step's result,
+      // e.g. the charge id in its output:
+      compensate: { tool: "refund", argsFrom: (r) => ({ id: parseChargeId(r.output) }) },
+    },
+    { name: "ship-box", tool: "ship", args: { id: "box-1" } },
+  ],
+  { sessionId: "run-42" }, // optional; every call runs in this session
+);
+// saga.status: "completed" | "rolled-back" | "rollback-incomplete"
+// saga.steps: forward outcomes in order, including the failing step
+// saga.compensations: per-step outcome in the order attempted
+```
+
+Semantics, precisely:
+
+- **Any non-success triggers rollback.** Handler error, timeout, and every gate denial (allowlist, validation, capability, budget, concurrency) count as step failure; steps after the failure never run, and the failing step itself is never compensated — it did not complete.
+- **Compensations are ordinary gated calls.** They go through `execute`, so policy can deny one, the session budget charges for them, and every forward and compensating call lands in the same audit log. A denied compensation surfaces as a `failed` compensation with the gate's error code, not as a crash.
+- **Best-effort by default.** A failed compensation does not stop the remaining ones — undoing two of three steps beats undoing one. `compensation: "stop"` opts into halting at the first failure, leaving the rest `skipped`.
+- **Uncompensated steps are named, never hidden.** A completed step with no declared compensation is reported as `uncompensated`, and any `failed` / `uncompensated` / `skipped` compensation makes the status `rollback-incomplete` — never dressed up as rolled back.
+- **Shape errors fail before anything runs.** An empty step list, a missing tool name, both `args` and `argsFrom`, or a bad `compensation` mode throws `ToolError` `INVALID_SAGA` with zero handlers executed. Step failures themselves never throw; they are reported in the result after rollback.
+- **Compensation is not atomicity.** Intermediate states are visible while the saga runs, and a process crash mid-saga leaves whatever was done done. Durable saga state belongs in the caller's own store; the audit log records every call either way.
+
 ## Secret redaction
 
 Tools leak. A config dump, an upstream error echoing its auth header, a debug endpoint returning its own credentials — whatever a handler returns goes straight into the model's context and, via error messages and approval reasons, into logs. Redaction is on by default (`strict`):
@@ -214,6 +253,14 @@ Capability policy (destructive tool needs a human):
   approval requested: delete_record [destructive] argsHash=c5e1b40b2dc9…
 #2 delete_record -> allow "deleted rec-1" | records left=0
 
+Saga compensation rollback (shipping fails, undo in reverse):
+  step reserve-room -> allow
+  step charge-card -> allow
+  step ship-box -> error TOOL_ERROR
+  compensate charge-card via refund -> compensated
+  compensate reserve-room via release -> compensated
+  saga status=rolled-back | ledger=reserved:room-1, charged:pay-1, refunded:pay-1, released:room-1
+
 Audit trail (NDJSON):
 {"seq":1,"timestamp":"2026-12-21T06:37:37.166Z","tool":"calculator","argsHash":"a5adae52cd195f3ec6afb37834f2cc0c15b901c90db70fabf48de92b1bfabdc6","decision":"allow","durationMs":1,"truncated":false,"outputBytes":2,"redactions":{"mode":"strict","total":0,"byCategory":{}}}
 {"seq":2,"timestamp":"2026-12-21T06:37:37.171Z","tool":"shell","argsHash":"2433964cb762be1fbb471a8755c164959036372028b55a0e91103de4459f4137","decision":"deny","durationMs":0,"truncated":false,"outputBytes":0,"errorCode":"TOOL_NOT_ALLOWED","redactions":{"mode":"strict","total":0,"byCategory":{}}}
@@ -244,6 +291,7 @@ This is an in-process guardrail layer, not OS-level isolation:
 - The approver is an injected callback; there is no built-in approval UI, queue, or identity system. `approver` names in the audit log are whatever your callback returns — authenticate the human in your own review surface. Capabilities are declarations by the tool author: a tool that declares `read` but secretly writes is lying to the policy, and the sandbox cannot detect that (same trust boundary as handlers themselves).
 - Redaction is shape-and-entropy heuristics, not complete DLP. A secret with an unusual shape, split across lines, or encoded (base64 of a key is just another high-entropy token only if it clears the guards) can pass. Treat it as a safety net for common leak paths; do not hand tools credentials they do not need.
 - A dry-run plan previews verdicts against current state; it does not reserve budget, hold approvals, or guarantee the same verdicts at execution time if state changes in between. Byte estimates are worst-case caps, not predicted output sizes.
+- Saga rollback is compensation, not atomicity: intermediate states are visible to the world while a saga runs, a process crash mid-saga leaves completed steps completed, and a step whose compensation is missing or itself fails is reported as `rollback-incomplete` for a human or a reconciler to finish. There is no durable saga journal in the sandbox.
 - Session budgets are in-process metering: counters live in this sandbox instance and reset with the process. `costUnits` is a declarative per-tool estimate declared by the tool author, not measured billing — a tool that secretly does expensive work still charges only its declared units. Budgets bound aggregate volume, not the cost of any single handler's internals.
 
 ## API
@@ -254,6 +302,7 @@ This is an in-process guardrail layer, not OS-level isolation:
 | `sandbox.register(tool)` | Add a tool: `name`, `description`, `inputSchema`, optional `timeoutMs` / `maxOutputBytes` / `costUnits` (default 1) / `capabilities` (default `["destructive"]`) / `redaction` (`"strict"` default, `"off"` explicit and audited), `handler(args, { signal, tool, sessionId? })`. |
 | `sandbox.execute(name, args, opts?)` | Run one gated call. `opts` may carry `sessionId` to run inside a budgeted session. Returns `ExecutionResult` with `decision` (`allow` / `deny` / `timeout` / `error`), `output`, `truncated`, `errorCode`, `validationIssues`, `durationMs`, `auditSeq`, plus `budget` snapshot and `budgetDimension` for session calls, `capabilities` / `approval` when the capability gate is enabled, and `redactions` counts on every result. |
 | `sandbox.plan(calls, opts?)` | Dry-run a batch (`{ tool, args, sessionId?, maxOutputBytes? }[]`, batch-default `sessionId` in `opts`): per-call `allow` / `deny` / `needs-approval` verdicts with reasons, error codes, estimated charges, and projected session snapshots. Executes nothing, charges nothing, asks no approver. |
+| `sandbox.executeSaga(steps, opts?)` | Multi-step saga with compensation rollback: steps (`{ name?, tool, args, timeoutMs?, maxOutputBytes?, compensate?: { tool, args? \| argsFrom? } }[]`) run sequentially through the gates; on failure, completed steps are compensated in reverse order through the same gates. `opts`: `sessionId`, `compensation: "continue" \| "stop"`. Returns `SagaResult` (`completed` / `rolled-back` / `rollback-incomplete`). |
 | `sandbox.planAuditLog()` / `sandbox.planAuditNdjson()` | Dry-run verdicts (`kind: "plan"`, own sequence), separate from the execution audit log. |
 | `sandbox.openSession(id, budget?)` | Open an isolated budgeted session (`maxCalls` / `maxOutputBytes` / `maxCostUnits`, at least one). Returns the initial `BudgetSnapshot`. |
 | `sandbox.budgetSnapshot(id)` | Current usage and remaining quota, or `undefined` for an unknown session. |
@@ -267,11 +316,11 @@ This is an in-process guardrail layer, not OS-level isolation:
 | `createHttpGetTool({ allowedHosts, fetchImpl? })` | Example tool: HTTP GET with a host allowlist enforced on the initial URL and every redirect. `fetchImpl` is injectable for tests. |
 | `ToolError` | Typed error with a stable `code`; handlers throw it to control their `errorCode`. |
 
-Error codes: `TOOL_NOT_ALLOWED`, `INVALID_ARGUMENTS`, `CAPABILITY_DENIED`, `APPROVAL_DENIED`, `APPROVAL_TIMEOUT`, `APPROVAL_UNAVAILABLE`, `APPROVAL_ERROR`, `BUDGET_EXHAUSTED` (with `budgetDimension`), `SESSION_NOT_FOUND`, `CONCURRENCY_LIMIT`, `MALFORMED_CALL` (plan entries; a non-array plan batch throws `INVALID_PLAN`), `TIMEOUT`, `OUTPUT_NOT_SERIALIZABLE`, plus tool-specific codes (`PATH_OUTSIDE_ROOT`, `HOST_NOT_ALLOWED`, `DIVISION_BY_ZERO`, …). Session management throws `ToolError` with `INVALID_BUDGET` / `INVALID_SESSION` / `SESSION_EXISTS` / `SESSION_NOT_FOUND` on misuse; invalid capability declarations throw `INVALID_TOOL` and invalid policy throws `INVALID_POLICY`.
+Error codes: `TOOL_NOT_ALLOWED`, `INVALID_ARGUMENTS`, `CAPABILITY_DENIED`, `APPROVAL_DENIED`, `APPROVAL_TIMEOUT`, `APPROVAL_UNAVAILABLE`, `APPROVAL_ERROR`, `BUDGET_EXHAUSTED` (with `budgetDimension`), `SESSION_NOT_FOUND`, `CONCURRENCY_LIMIT`, `MALFORMED_CALL` (plan entries; a non-array plan batch throws `INVALID_PLAN`; a malformed saga throws `INVALID_SAGA` before any handler runs), `TIMEOUT`, `OUTPUT_NOT_SERIALIZABLE`, plus tool-specific codes (`PATH_OUTSIDE_ROOT`, `HOST_NOT_ALLOWED`, `DIVISION_BY_ZERO`, …). Session management throws `ToolError` with `INVALID_BUDGET` / `INVALID_SESSION` / `SESSION_EXISTS` / `SESSION_NOT_FOUND` on misuse; invalid capability declarations throw `INVALID_TOOL` and invalid policy throws `INVALID_POLICY`.
 
 ## Tests
 
-102 tests cover the gates end to end: unregistered-tool denial, each validation failure class, timeout verdicts with and without signal cooperation, byte-exact truncation (including multi-byte UTF-8), the concurrency cap, audit completeness and canonical hashing, session budgets (each dimension's denial, exact-limit admission, over-budget handlers never running, session isolation and reset, audit recompute, atomic reservation under concurrency), capability policy (undeclared-as-destructive approval, deny/strictest-wins, approval refusal/timeout/error/malformed/unavailable all fail-closed with handlers never running, approval audit records, no budget charge on refusal), secret redaction (each credential shape, secret-named assignments counted once, entropy heuristic with UUID/hash exemptions, output/error/validation/approval surfaces, redaction before truncation, explicit off recorded in audit), dry-run planning (zero execution/charge/approval, verdict and error-code consistency with sequential execution, cumulative budget simulation per dimension, byte-cap tightening, separate plan audit, malformed entries, concurrency reporting), and the three example tools' domain boundaries (path traversal, expression injection, redirect-to-attacker-host).
+117 tests cover the gates end to end: unregistered-tool denial, each validation failure class, timeout verdicts with and without signal cooperation, byte-exact truncation (including multi-byte UTF-8), the concurrency cap, audit completeness and canonical hashing, session budgets (each dimension's denial, exact-limit admission, over-budget handlers never running, session isolation and reset, audit recompute, atomic reservation under concurrency), capability policy (undeclared-as-destructive approval, deny/strictest-wins, approval refusal/timeout/error/malformed/unavailable all fail-closed with handlers never running, approval audit records, no budget charge on refusal), secret redaction (each credential shape, secret-named assignments counted once, entropy heuristic with UUID/hash exemptions, output/error/validation/approval surfaces, redaction before truncation, explicit off recorded in audit), saga compensation rollback (reverse-order undo judged against a ground-truth ledger, denial/timeout-triggered rollback, best-effort vs stop-on-failure compensation, uncompensated steps named, `argsFrom` derivation and failure, compensations gated and budget-charged like any call, malformed sagas throwing before any handler runs), dry-run planning (zero execution/charge/approval, verdict and error-code consistency with sequential execution, cumulative budget simulation per dimension, byte-cap tightening, separate plan audit, malformed entries, concurrency reporting), and the three example tools' domain boundaries (path traversal, expression injection, redirect-to-attacker-host).
 
 ## License
 
