@@ -1,6 +1,6 @@
 # tool-call-sandbox
 
-A zero-dependency TypeScript sandbox for LLM agent tool calls: allowlisted tools, schema-validated arguments, capability policy with human approval gates, session-level tool-call budgets, dry-run planning, saga compensation rollback, secret redaction, per-call timeouts, bounded output, and a complete audit trail of every execution attempt.
+A zero-dependency TypeScript sandbox for LLM agent tool calls: allowlisted tools, schema-validated arguments, capability policy with human approval gates, session-level tool-call budgets, dry-run planning, saga compensation rollback, per-tool retry backoff and circuit breakers, secret redaction, per-call timeouts, bounded output, and a complete audit trail of every execution attempt.
 
 Node ≥ 20. No runtime dependencies.
 
@@ -23,7 +23,7 @@ Multi-step workflows get `executeSaga()`: steps run sequentially through the sam
 
 ```bash
 npm install
-npm test     # 117 tests
+npm test     # 137 tests
 npm run demo
 ```
 
@@ -200,6 +200,37 @@ Semantics, precisely:
 - **Shape errors fail before anything runs.** An empty step list, a missing tool name, both `args` and `argsFrom`, or a bad `compensation` mode throws `ToolError` `INVALID_SAGA` with zero handlers executed. Step failures themselves never throw; they are reported in the result after rollback.
 - **Compensation is not atomicity.** Intermediate states are visible while the saga runs, and a process crash mid-saga leaves whatever was done done. Durable saga state belongs in the caller's own store; the audit log records every call either way.
 
+## Retry backoff and circuit breakers
+
+Upstreams flake, and an agent that retries a dead upstream in a tight loop turns a blip into an outage. Tools can opt into per-tool resilience — retry with exponential backoff, a circuit breaker, or both:
+
+```ts
+sandbox.register({
+  name: "lookup_status",
+  description: "Look up shipment status from a flaky upstream.",
+  capabilities: ["network"],
+  idempotent: true, // required for retry: re-running must be safe
+  inputSchema: { type: "object", required: ["id"], properties: { id: { type: "string" } } },
+  resilience: {
+    retry: { maxAttempts: 3, initialDelayMs: 100, maxDelayMs: 5_000, backoffMultiplier: 2, jitter: "full" },
+    circuitBreaker: { failureThreshold: 5, resetTimeoutMs: 30_000 },
+  },
+  handler: async (args, { signal }) => lookupStatus(args.id as string, { signal }),
+});
+// result.resilience: { attempts, delaysMs, stoppedReason?, circuit? }
+sandbox.circuitSnapshot("lookup_status"); // { state, consecutiveFailures, retryAfterMs?, ... }
+sandbox.resetCircuit("lookup_status");    // manual close
+```
+
+Semantics, precisely:
+
+- **Retry is opt-in and idempotency-gated.** Registration refuses a retry policy with `maxAttempts > 1` (default 3, cap 10) on a tool that does not declare `idempotent: true` — the sandbox cannot verify idempotency, but it refuses to re-run a handler silently on an undeclared tool. The delay before retry *n* is `min(maxDelayMs, initialDelayMs * backoffMultiplier^(n-1))`, with full jitter (uniform in `[0, cap]`, the default) or exact delays (`jitter: "none"`). `retryableErrorCodes` can restrict which failures retry (`"TIMEOUT"` covers timeouts); by default every handler error and timeout retries except deterministic `OUTPUT_NOT_SERIALIZABLE`.
+- **Every attempt is a full gated execution.** Allowlist, validation, capability/approval, session budget, concurrency, timeout, redaction, and output cap all re-apply per attempt, each attempt writes its own audit entry (with a `resilience: { attempt, maxAttempts, circuitState? }` record) and charges the session budget — so a retry loop cannot outrun the budget wall, and approval is asked per attempt, not once for many executions. Gate denials (validation, capability, budget, concurrency) are never retried. The concurrency slot is released during backoff. The final result carries `resilience: { attempts, delaysMs, stoppedReason?, circuit? }`, where `stoppedReason` is `attempts-exhausted`, `non-retryable`, `circuit-open`, or `backoff-error`; `auditSeq` names the final attempt's entry.
+- **The breaker counts consecutive handler failures, per attempt.** Gate denials neither trip nor reset it; any success resets the count. At `failureThreshold` it opens: calls fail fast with `CIRCUIT_OPEN` (attempt 0 in the audit log) before approval, budget, or the concurrency slot are touched, and the message names the remaining `retryAfterMs`. A breaker tripping mid-retry stops the retry loop immediately, returning the last handler error with `stoppedReason: "circuit-open"`.
+- **Half-open admits exactly one probe.** After `resetTimeoutMs`, one probe call runs; concurrent calls still fail fast. Probe success closes the breaker, probe failure re-opens it for a fresh window. A probe denied by a later gate (approval refused, budget exhausted, concurrency full) does not consume the probe slot, because the downstream was never tested — the next call probes instead. Argument validation runs before the breaker claim, so malformed calls report `INVALID_ARGUMENTS` and never consume the probe.
+- **Planning previews the breaker.** `plan()` denies with `CIRCUIT_OPEN` while the breaker is open, reports the snapshot on the entry, notes a half-open probe and the retry ceiling in the reason, and never claims the probe. Retry estimates are per attempt (a call may charge up to `maxAttempts` times if it keeps failing).
+- Saga steps and compensations go through `execute`, so resilience applies to them unchanged. `sleep` and `random` are injectable sandbox options for deterministic tests; breaker time uses the injectable `now` clock.
+
 ## Secret redaction
 
 Tools leak. A config dump, an upstream error echoing its auth header, a debug endpoint returning its own credentials — whatever a handler returns goes straight into the model's context and, via error messages and approval reasons, into logs. Redaction is on by default (`strict`):
@@ -261,6 +292,11 @@ Saga compensation rollback (shipping fails, undo in reverse):
   compensate reserve-room via release -> compensated
   saga status=rolled-back | ledger=reserved:room-1, charged:pay-1, refunded:pay-1, released:room-1
 
+Resilience (retry with backoff, then circuit breaker):
+#2 lookup_status -> allow "status of box-1: in transit" | attempts=2 delaysMs=10
+#4 lookup_status -> error TOOL_ERROR: upstream unavailable | attempts=2 stopped=circuit-open circuit=open
+#5 lookup_status -> deny CIRCUIT_OPEN: circuit breaker for tool "lookup_status" is open; retry after 30000ms | attempts=0 upstreamCalls=4
+
 Audit trail (NDJSON):
 {"seq":1,"timestamp":"2026-12-21T06:37:37.166Z","tool":"calculator","argsHash":"a5adae52cd195f3ec6afb37834f2cc0c15b901c90db70fabf48de92b1bfabdc6","decision":"allow","durationMs":1,"truncated":false,"outputBytes":2,"redactions":{"mode":"strict","total":0,"byCategory":{}}}
 {"seq":2,"timestamp":"2026-12-21T06:37:37.171Z","tool":"shell","argsHash":"2433964cb762be1fbb471a8755c164959036372028b55a0e91103de4459f4137","decision":"deny","durationMs":0,"truncated":false,"outputBytes":0,"errorCode":"TOOL_NOT_ALLOWED","redactions":{"mode":"strict","total":0,"byCategory":{}}}
@@ -278,6 +314,7 @@ The attacker controls text the model reads: a web page, a document, a user messa
 - **Resource abuse**: a tool call that hangs, floods output, or fans out into hundreds of parallel calls → timeout, output cap, and concurrency cap.
 - **The infinite legal loop**: every individual call is allowlisted, valid, fast, and small, but the agent never stops — cost and abuse accumulate without any single call misbehaving → session budget (calls / delivered bytes / cost units) denies by dimension before execution once the quota is spent.
 - **Credential leakage**: a tool returns its own config, an upstream error echoes an auth header, an approver pastes a key into a reason → secret redaction scrubs output, error messages, and audit free text before any of it reaches the model or the log.
+- **Flaky or dead upstreams**: the model retries a failing tool forever, or a transient error kills a task that one retry would save → per-tool retry with backoff and full jitter for declared-idempotent tools, bounded by the session budget per attempt, plus a circuit breaker that fails fast while the upstream is down and probes once per reset window.
 - **After the fact**: every attempt is in the audit log with a hash of its arguments, so you can prove what the agent tried to do without storing sensitive argument values.
 
 ## Honest boundaries
@@ -292,17 +329,19 @@ This is an in-process guardrail layer, not OS-level isolation:
 - Redaction is shape-and-entropy heuristics, not complete DLP. A secret with an unusual shape, split across lines, or encoded (base64 of a key is just another high-entropy token only if it clears the guards) can pass. Treat it as a safety net for common leak paths; do not hand tools credentials they do not need.
 - A dry-run plan previews verdicts against current state; it does not reserve budget, hold approvals, or guarantee the same verdicts at execution time if state changes in between. Byte estimates are worst-case caps, not predicted output sizes.
 - Saga rollback is compensation, not atomicity: intermediate states are visible to the world while a saga runs, a process crash mid-saga leaves completed steps completed, and a step whose compensation is missing or itself fails is reported as `rollback-incomplete` for a human or a reconciler to finish. There is no durable saga journal in the sandbox.
+- Resilience state is in-process and per sandbox instance: breaker counts reset with the process and are not shared across replicas, so a fleet needs its own coordination for a global breaker. `idempotent: true` is a declaration by the tool author, like capabilities — a tool that lies about it can be executed more than once per call. A timed-out attempt whose handler ignores the `AbortSignal` may still be running when the retry starts.
 - Session budgets are in-process metering: counters live in this sandbox instance and reset with the process. `costUnits` is a declarative per-tool estimate declared by the tool author, not measured billing — a tool that secretly does expensive work still charges only its declared units. Budgets bound aggregate volume, not the cost of any single handler's internals.
 
 ## API
 
 | Export | Purpose |
 | --- | --- |
-| `ToolCallSandbox` | Registry + gated execution + audit log. Options: `defaultTimeoutMs`, `defaultMaxOutputBytes`, `maxConcurrent`, `auditCapacity`, injectable `now` clock, default `sessionBudget`, `capabilityPolicy`, `approver`, `approvalTimeoutMs`, `redaction` (default `"strict"`). |
-| `sandbox.register(tool)` | Add a tool: `name`, `description`, `inputSchema`, optional `timeoutMs` / `maxOutputBytes` / `costUnits` (default 1) / `capabilities` (default `["destructive"]`) / `redaction` (`"strict"` default, `"off"` explicit and audited), `handler(args, { signal, tool, sessionId? })`. |
-| `sandbox.execute(name, args, opts?)` | Run one gated call. `opts` may carry `sessionId` to run inside a budgeted session. Returns `ExecutionResult` with `decision` (`allow` / `deny` / `timeout` / `error`), `output`, `truncated`, `errorCode`, `validationIssues`, `durationMs`, `auditSeq`, plus `budget` snapshot and `budgetDimension` for session calls, `capabilities` / `approval` when the capability gate is enabled, and `redactions` counts on every result. |
+| `ToolCallSandbox` | Registry + gated execution + audit log. Options: `defaultTimeoutMs`, `defaultMaxOutputBytes`, `maxConcurrent`, `auditCapacity`, injectable `now` clock, default `sessionBudget`, `capabilityPolicy`, `approver`, `approvalTimeoutMs`, `redaction` (default `"strict"`), injectable `sleep` / `random` for retry backoff. |
+| `sandbox.register(tool)` | Add a tool: `name`, `description`, `inputSchema`, optional `timeoutMs` / `maxOutputBytes` / `costUnits` (default 1) / `capabilities` (default `["destructive"]`) / `redaction` (`"strict"` default, `"off"` explicit and audited) / `idempotent` / `resilience` (`{ retry?, circuitBreaker? }`), `handler(args, { signal, tool, sessionId? })`. |
+| `sandbox.execute(name, args, opts?)` | Run one gated call. `opts` may carry `sessionId` to run inside a budgeted session. Returns `ExecutionResult` with `decision` (`allow` / `deny` / `timeout` / `error`), `output`, `truncated`, `errorCode`, `validationIssues`, `durationMs`, `auditSeq`, plus `budget` snapshot and `budgetDimension` for session calls, `capabilities` / `approval` when the capability gate is enabled, `redactions` counts on every result, and a `resilience` report (`attempts`, `delaysMs`, `stoppedReason`, `circuit`) for tools that declare resilience. |
 | `sandbox.plan(calls, opts?)` | Dry-run a batch (`{ tool, args, sessionId?, maxOutputBytes? }[]`, batch-default `sessionId` in `opts`): per-call `allow` / `deny` / `needs-approval` verdicts with reasons, error codes, estimated charges, and projected session snapshots. Executes nothing, charges nothing, asks no approver. |
 | `sandbox.executeSaga(steps, opts?)` | Multi-step saga with compensation rollback: steps (`{ name?, tool, args, timeoutMs?, maxOutputBytes?, compensate?: { tool, args? \| argsFrom? } }[]`) run sequentially through the gates; on failure, completed steps are compensated in reverse order through the same gates. `opts`: `sessionId`, `compensation: "continue" \| "stop"`. Returns `SagaResult` (`completed` / `rolled-back` / `rollback-incomplete`). |
+| `sandbox.circuitSnapshot(tool)` / `sandbox.resetCircuit(tool)` | Breaker snapshot (`state`, `consecutiveFailures`, `retryAfterMs`, `probeInFlight`) or manual reset to closed; `undefined` when the tool has no breaker. |
 | `sandbox.planAuditLog()` / `sandbox.planAuditNdjson()` | Dry-run verdicts (`kind: "plan"`, own sequence), separate from the execution audit log. |
 | `sandbox.openSession(id, budget?)` | Open an isolated budgeted session (`maxCalls` / `maxOutputBytes` / `maxCostUnits`, at least one). Returns the initial `BudgetSnapshot`. |
 | `sandbox.budgetSnapshot(id)` | Current usage and remaining quota, or `undefined` for an unknown session. |
@@ -316,11 +355,11 @@ This is an in-process guardrail layer, not OS-level isolation:
 | `createHttpGetTool({ allowedHosts, fetchImpl? })` | Example tool: HTTP GET with a host allowlist enforced on the initial URL and every redirect. `fetchImpl` is injectable for tests. |
 | `ToolError` | Typed error with a stable `code`; handlers throw it to control their `errorCode`. |
 
-Error codes: `TOOL_NOT_ALLOWED`, `INVALID_ARGUMENTS`, `CAPABILITY_DENIED`, `APPROVAL_DENIED`, `APPROVAL_TIMEOUT`, `APPROVAL_UNAVAILABLE`, `APPROVAL_ERROR`, `BUDGET_EXHAUSTED` (with `budgetDimension`), `SESSION_NOT_FOUND`, `CONCURRENCY_LIMIT`, `MALFORMED_CALL` (plan entries; a non-array plan batch throws `INVALID_PLAN`; a malformed saga throws `INVALID_SAGA` before any handler runs), `TIMEOUT`, `OUTPUT_NOT_SERIALIZABLE`, plus tool-specific codes (`PATH_OUTSIDE_ROOT`, `HOST_NOT_ALLOWED`, `DIVISION_BY_ZERO`, …). Session management throws `ToolError` with `INVALID_BUDGET` / `INVALID_SESSION` / `SESSION_EXISTS` / `SESSION_NOT_FOUND` on misuse; invalid capability declarations throw `INVALID_TOOL` and invalid policy throws `INVALID_POLICY`.
+Error codes: `TOOL_NOT_ALLOWED`, `CIRCUIT_OPEN` (breaker open or probe in flight; fail-fast, no handler run), `INVALID_ARGUMENTS`, `CAPABILITY_DENIED`, `APPROVAL_DENIED`, `APPROVAL_TIMEOUT`, `APPROVAL_UNAVAILABLE`, `APPROVAL_ERROR`, `BUDGET_EXHAUSTED` (with `budgetDimension`), `SESSION_NOT_FOUND`, `CONCURRENCY_LIMIT`, `MALFORMED_CALL` (plan entries; a non-array plan batch throws `INVALID_PLAN`; a malformed saga throws `INVALID_SAGA` before any handler runs), `TIMEOUT`, `OUTPUT_NOT_SERIALIZABLE`, plus tool-specific codes (`PATH_OUTSIDE_ROOT`, `HOST_NOT_ALLOWED`, `DIVISION_BY_ZERO`, …). Session management throws `ToolError` with `INVALID_BUDGET` / `INVALID_SESSION` / `SESSION_EXISTS` / `SESSION_NOT_FOUND` on misuse; invalid capability declarations throw `INVALID_TOOL` and invalid policy throws `INVALID_POLICY`.
 
 ## Tests
 
-117 tests cover the gates end to end: unregistered-tool denial, each validation failure class, timeout verdicts with and without signal cooperation, byte-exact truncation (including multi-byte UTF-8), the concurrency cap, audit completeness and canonical hashing, session budgets (each dimension's denial, exact-limit admission, over-budget handlers never running, session isolation and reset, audit recompute, atomic reservation under concurrency), capability policy (undeclared-as-destructive approval, deny/strictest-wins, approval refusal/timeout/error/malformed/unavailable all fail-closed with handlers never running, approval audit records, no budget charge on refusal), secret redaction (each credential shape, secret-named assignments counted once, entropy heuristic with UUID/hash exemptions, output/error/validation/approval surfaces, redaction before truncation, explicit off recorded in audit), saga compensation rollback (reverse-order undo judged against a ground-truth ledger, denial/timeout-triggered rollback, best-effort vs stop-on-failure compensation, uncompensated steps named, `argsFrom` derivation and failure, compensations gated and budget-charged like any call, malformed sagas throwing before any handler runs), dry-run planning (zero execution/charge/approval, verdict and error-code consistency with sequential execution, cumulative budget simulation per dimension, byte-cap tightening, separate plan audit, malformed entries, concurrency reporting), and the three example tools' domain boundaries (path traversal, expression injection, redirect-to-attacker-host).
+137 tests cover the gates end to end: unregistered-tool denial, each validation failure class, timeout verdicts with and without signal cooperation, byte-exact truncation (including multi-byte UTF-8), the concurrency cap, audit completeness and canonical hashing, session budgets (each dimension's denial, exact-limit admission, over-budget handlers never running, session isolation and reset, audit recompute, atomic reservation under concurrency), capability policy (undeclared-as-destructive approval, deny/strictest-wins, approval refusal/timeout/error/malformed/unavailable all fail-closed with handlers never running, approval audit records, no budget charge on refusal), secret redaction (each credential shape, secret-named assignments counted once, entropy heuristic with UUID/hash exemptions, output/error/validation/approval surfaces, redaction before truncation, explicit off recorded in audit), saga compensation rollback (reverse-order undo judged against a ground-truth ledger, denial/timeout-triggered rollback, best-effort vs stop-on-failure compensation, uncompensated steps named, `argsFrom` derivation and failure, compensations gated and budget-charged like any call, malformed sagas throwing before any handler runs), resilience (backoff formula and jitter bounds, retryable-code filtering, timeout retry, gate denials never retried, per-attempt budget charging, concurrency slot released during backoff, breaker open/half-open/probe semantics including single-probe concurrency and approval-denied probes not consuming the slot, mid-retry breaker trip, plan preview of an open breaker), dry-run planning (zero execution/charge/approval, verdict and error-code consistency with sequential execution, cumulative budget simulation per dimension, byte-cap tightening, separate plan audit, malformed entries, concurrency reporting), and the three example tools' domain boundaries (path traversal, expression injection, redirect-to-attacker-host).
 
 ## License
 

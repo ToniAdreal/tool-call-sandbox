@@ -214,6 +214,53 @@ async function main(): Promise<void> {
   }
   console.log(`  saga status=${saga.status} | ledger=${ledger.join(", ")}`);
 
+  // Resilience: an idempotent lookup retries transient upstream
+  // failures with backoff (every attempt gated and audited), and a
+  // circuit breaker fails fast once the upstream is clearly down
+  // instead of letting the agent hammer it.
+  console.log("\nResilience (retry with backoff, then circuit breaker):");
+  const resilient = new ToolCallSandbox();
+  let upstreamCalls = 0;
+  resilient.register({
+    name: "lookup_status",
+    description: "Look up shipment status from a flaky upstream.",
+    capabilities: ["network"],
+    idempotent: true,
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      additionalProperties: false,
+      properties: { id: { type: "string" } },
+    },
+    resilience: {
+      retry: { maxAttempts: 3, initialDelayMs: 10, backoffMultiplier: 2, jitter: "none" },
+      circuitBreaker: { failureThreshold: 2, resetTimeoutMs: 30_000 },
+    },
+    handler: (args) => {
+      upstreamCalls += 1;
+      // Call 1 fails transiently, call 2 succeeds; from call 3 the
+      // upstream is down for good.
+      if (upstreamCalls !== 2) throw new Error("upstream unavailable");
+      return `status of ${String(args["id"])}: in transit`;
+    },
+  });
+  const healed = await resilient.execute("lookup_status", { id: "box-1" });
+  console.log(
+    `#${healed.auditSeq} lookup_status -> ${healed.decision} ${JSON.stringify(healed.output)}` +
+      ` | attempts=${healed.resilience?.attempts} delaysMs=${healed.resilience?.delaysMs.join(",")}`,
+  );
+  const down = await resilient.execute("lookup_status", { id: "box-1" });
+  console.log(
+    `#${down.auditSeq} lookup_status -> ${down.decision} ${down.errorCode}: ${down.errorMessage}` +
+      ` | attempts=${down.resilience?.attempts} stopped=${down.resilience?.stoppedReason}` +
+      ` circuit=${down.resilience?.circuit?.state}`,
+  );
+  const fastFail = await resilient.execute("lookup_status", { id: "box-1" });
+  console.log(
+    `#${fastFail.auditSeq} lookup_status -> ${fastFail.decision} ${fastFail.errorCode}: ${fastFail.errorMessage}` +
+      ` | attempts=${fastFail.resilience?.attempts} upstreamCalls=${upstreamCalls}`,
+  );
+
   console.log("\nAudit trail (NDJSON):");
   console.log(sandbox.auditNdjson());
   console.log(guarded.auditNdjson());

@@ -8,6 +8,32 @@ import {
   type RedactionSummary,
 } from "./redact.js";
 import { executeSaga, type SagaOptions, type SagaResult, type SagaStep } from "./saga.js";
+import {
+  CircuitBreaker,
+  backoffDelayMs,
+  isRetryable,
+  normalizeResilience,
+  type CircuitSnapshot,
+  type NormalizedResiliencePolicy,
+  type ResilienceAudit,
+  type ResiliencePolicy,
+  type ResilienceReport,
+  type ResilienceStopReason,
+} from "./resilience.js";
+
+export type {
+  CircuitBreakerPolicy,
+  CircuitSnapshot,
+  CircuitState,
+  NormalizedCircuitBreakerPolicy,
+  NormalizedResiliencePolicy,
+  NormalizedRetryPolicy,
+  ResilienceAudit,
+  ResiliencePolicy,
+  ResilienceReport,
+  ResilienceStopReason,
+  RetryPolicy,
+} from "./resilience.js";
 
 export type { RedactionCategory, RedactionMode, RedactionSummary } from "./redact.js";
 
@@ -43,6 +69,14 @@ export type { RedactionCategory, RedactionMode, RedactionSummary } from "./redac
  * `executeSaga()` runs a multi-step workflow with compensation
  * rollback: a failed step compensates the completed steps in
  * reverse order, every call through the same gates and audit log.
+ *
+ * Tools may opt into per-tool resilience (`resilience` on the tool
+ * definition): retry with exponential backoff and full jitter
+ * (idempotent tools only; every attempt is a full gated, audited,
+ * budget-charged execution, and gate denials are never retried),
+ * and a circuit breaker that fails fast with `CIRCUIT_OPEN` after
+ * consecutive handler failures and admits a single half-open probe
+ * after its reset window. See `resilience.ts` for exact semantics.
  *
  * This is a guardrail layer, not OS isolation: it does not protect
  * against malicious code running in the same process. See README.
@@ -154,6 +188,18 @@ export interface ToolDefinition {
    * is recorded on every audit entry for the tool.
    */
   redaction?: RedactionMode;
+  /**
+   * The tool author declares that re-running the handler with the
+   * same arguments is safe. Required for a retry policy with
+   * `maxAttempts > 1`; registration refuses retry without it.
+   */
+  idempotent?: boolean;
+  /**
+   * Per-tool retry backoff and/or circuit breaker. Omit for the
+   * default: exactly one attempt, no breaker. Normalized (defaults
+   * resolved) at registration; `listTools()` reports the result.
+   */
+  resilience?: ResiliencePolicy;
   handler: ToolHandler;
 }
 
@@ -230,6 +276,10 @@ export interface SandboxOptions {
    * model or the log. Per-tool `redaction` overrides this.
    */
   redaction?: RedactionMode;
+  /** Injectable backoff sleep for deterministic tests. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Injectable randomness in [0, 1] for retry jitter. */
+  random?: () => number;
 }
 
 export interface ExecuteOptions {
@@ -259,6 +309,8 @@ export interface AuditEntry {
   approval?: ApprovalAudit;
   /** Redaction mode and counts for this call; never the values. */
   redactions: RedactionSummary;
+  /** Attempt record, present when the tool declares resilience. */
+  resilience?: ResilienceAudit;
 }
 
 export interface ExecutionResult {
@@ -287,6 +339,12 @@ export interface ExecutionResult {
   approval?: ApprovalAudit;
   /** Redaction mode and counts for this call; never the values. */
   redactions: RedactionSummary;
+  /**
+   * Retry/circuit summary, present when the tool declares
+   * resilience. `auditSeq` names the final attempt's audit entry;
+   * earlier attempts have their own entries.
+   */
+  resilience?: ResilienceReport;
 }
 
 
@@ -353,6 +411,8 @@ export interface PlanEntry {
   projectedBudget?: BudgetSnapshot;
   /** Sequence number in the plan audit log (not the execution log). */
   auditSeq: number;
+  /** Breaker snapshot at plan time, when the tool has a circuit breaker. */
+  circuit?: CircuitSnapshot;
 }
 
 export interface PlanResult {
@@ -399,6 +459,8 @@ export interface PlanAuditEntry {
   capabilities?: ToolCapability[];
   estimated: EstimatedBudget;
   redactions: RedactionSummary;
+  /** Breaker snapshot at plan time, when the tool has a circuit breaker. */
+  circuit?: CircuitSnapshot;
 }
 
 export class ToolError extends Error {
@@ -594,6 +656,9 @@ export class ToolCallSandbox {
   private readonly approver: Approver | undefined;
   private readonly approvalTimeoutMs: number;
   private readonly redactionMode: RedactionMode;
+  private readonly breakers = new Map<string, CircuitBreaker>();
+  private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly randomFn: () => number;
 
   constructor(options: SandboxOptions = {}) {
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 5_000;
@@ -623,6 +688,15 @@ export class ToolCallSandbox {
       throw new ToolError("INVALID_OPTION", 'redaction must be "strict" or "off"');
     }
     this.redactionMode = options.redaction ?? "strict";
+    if (options.sleep !== undefined && typeof options.sleep !== "function") {
+      throw new ToolError("INVALID_OPTION", "sleep must be a function");
+    }
+    if (options.random !== undefined && typeof options.random !== "function") {
+      throw new ToolError("INVALID_OPTION", "random must be a function");
+    }
+    this.sleepFn =
+      options.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    this.randomFn = options.random ?? Math.random;
     if (this.maxConcurrent < 1) throw new ToolError("INVALID_OPTION", "maxConcurrent must be >= 1");
     if (this.auditCapacity < 1) throw new ToolError("INVALID_OPTION", "auditCapacity must be >= 1");
   }
@@ -648,12 +722,20 @@ export class ToolCallSandbox {
     if (this.tools.has(tool.name)) {
       throw new ToolError("DUPLICATE_TOOL", `tool "${tool.name}" is already registered`);
     }
+    const resilience = normalizeResilience(tool.resilience, tool.name, tool.idempotent);
     // Store a defensive copy with normalized capabilities: later
     // mutation of the caller's array cannot reclassify the tool.
     this.tools.set(tool.name, {
       ...tool,
       capabilities: normalizeCapabilities(tool.capabilities, tool.name),
+      ...(resilience !== undefined ? { resilience } : {}),
     });
+    if (resilience?.circuitBreaker !== undefined) {
+      this.breakers.set(
+        tool.name,
+        new CircuitBreaker(tool.name, resilience.circuitBreaker, this.now),
+      );
+    }
   }
 
   listTools(): Array<{
@@ -663,17 +745,56 @@ export class ToolCallSandbox {
     costUnits: number;
     capabilities: ToolCapability[];
     redaction: RedactionMode;
+    idempotent: boolean;
+    resilience?: NormalizedResiliencePolicy;
   }> {
     return [...this.tools.values()].map(
-      ({ name, description, inputSchema, costUnits, capabilities, redaction }) => ({
+      ({ name, description, inputSchema, costUnits, capabilities, redaction, idempotent, resilience }) => ({
         name,
         description,
         inputSchema,
         costUnits: costUnits ?? 1,
         capabilities: [...(capabilities ?? ["destructive"])],
         redaction: redaction ?? this.redactionMode,
+        idempotent: idempotent === true,
+        ...(resilience !== undefined
+          ? {
+              resilience: {
+                ...(resilience.retry !== undefined
+                  ? {
+                      retry: {
+                        ...resilience.retry,
+                        ...(resilience.retry.retryableErrorCodes !== undefined
+                          ? { retryableErrorCodes: [...resilience.retry.retryableErrorCodes] }
+                          : {}),
+                      },
+                    }
+                  : {}),
+                ...(resilience.circuitBreaker !== undefined
+                  ? { circuitBreaker: { ...resilience.circuitBreaker } }
+                  : {}),
+              } as NormalizedResiliencePolicy,
+            }
+          : {}),
       }),
     );
+  }
+
+  /** Breaker snapshot for a tool, or undefined when it has no breaker. */
+  circuitSnapshot(toolName: string): CircuitSnapshot | undefined {
+    return this.breakers.get(toolName)?.snapshot();
+  }
+
+  /**
+   * Manually close a tool's breaker and clear its failure count.
+   * Returns the post-reset snapshot, or undefined when the tool has
+   * no breaker. Historical audit entries are not rewritten.
+   */
+  resetCircuit(toolName: string): CircuitSnapshot | undefined {
+    const breaker = this.breakers.get(toolName);
+    if (breaker === undefined) return undefined;
+    breaker.reset();
+    return breaker.snapshot();
   }
 
   /** The capability gate is opt-in: policy or approver enables it. */
@@ -808,6 +929,7 @@ export class ToolCallSandbox {
         ? { approval: { ...entry.approval, capabilities: [...entry.approval.capabilities] } }
         : {}),
       redactions: { ...entry.redactions, byCategory: { ...entry.redactions.byCategory } },
+      ...(entry.resilience !== undefined ? { resilience: { ...entry.resilience } } : {}),
     }));
   }
 
@@ -822,6 +944,7 @@ export class ToolCallSandbox {
       ...(entry.capabilities !== undefined ? { capabilities: [...entry.capabilities] } : {}),
       estimated: { ...entry.estimated },
       redactions: { ...entry.redactions, byCategory: { ...entry.redactions.byCategory } },
+      ...(entry.circuit !== undefined ? { circuit: { ...entry.circuit } } : {}),
     }));
   }
 
@@ -865,6 +988,7 @@ export class ToolCallSandbox {
       | "capabilities"
       | "approval"
       | "redactions"
+      | "resilience"
     >,
     budgetCtx?: {
       sessionId: string;
@@ -1014,7 +1138,143 @@ export class ToolCallSandbox {
     return undefined;
   }
 
+  /**
+   * Execute one tool call through every gate. Tools that declare
+   * resilience get retry-with-backoff and/or circuit-breaker
+   * semantics around the same single-attempt pipeline
+   * (`executeOnce`): each attempt is independently gated, audited,
+   * and budget-charged, gate denials are never retried, and an open
+   * breaker fails fast with `CIRCUIT_OPEN` before approval, budget,
+   * or the concurrency slot are touched. Argument validation runs
+   * before the breaker claim, so malformed calls still report
+   * `INVALID_ARGUMENTS` and never consume the half-open probe.
+   */
   async execute(name: string, args: unknown, options: ExecuteOptions = {}): Promise<ExecutionResult> {
+    const tool = this.tools.get(name);
+    const resilience = tool?.resilience as NormalizedResiliencePolicy | undefined;
+    if (tool === undefined || resilience === undefined) {
+      return this.executeOnce(name, args, options);
+    }
+    if (validate(args, tool.inputSchema).length > 0) {
+      return this.executeOnce(name, args, options);
+    }
+    const retry = resilience.retry;
+    const maxAttempts = retry?.maxAttempts ?? 1;
+    const breaker = this.breakers.get(name);
+    const delaysMs: number[] = [];
+    let attempts = 0;
+    let stoppedReason: ResilienceStopReason | undefined;
+    let last: ExecutionResult | undefined;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (breaker !== undefined) {
+        const claim = breaker.claim();
+        if (!claim.allowed) {
+          stoppedReason = "circuit-open";
+          if (last !== undefined) break;
+          // Fail fast: no handler, no budget charge, no approval ask.
+          const startedAt = this.now();
+          const sessionId = options.sessionId;
+          const sessionState =
+            sessionId !== undefined ? this.sessions.get(sessionId) : undefined;
+          const message = claim.probeInFlight
+            ? `circuit breaker for tool "${name}" is half-open and its probe call is already in flight`
+            : `circuit breaker for tool "${name}" is open; retry after ${claim.retryAfterMs ?? 0}ms`;
+          const denied = this.finish(
+            startedAt,
+            name,
+            args,
+            {
+              ok: false,
+              decision: "deny",
+              truncated: false,
+              outputBytes: 0,
+              errorCode: "CIRCUIT_OPEN",
+              errorMessage: message,
+            },
+            sessionId !== undefined
+              ? { sessionId, ...(sessionState !== undefined ? { state: sessionState } : {}) }
+              : undefined,
+            this.capabilityGateEnabled
+              ? { capabilities: tool.capabilities ?? ["destructive"] }
+              : undefined,
+          );
+          this.annotateAudit(denied.auditSeq, {
+            attempt: 0,
+            maxAttempts,
+            circuitState: breaker.snapshot().state,
+          });
+          return {
+            ...denied,
+            resilience: {
+              attempts: 0,
+              delaysMs,
+              ...(retry !== undefined ? { stoppedReason } : {}),
+              circuit: breaker.snapshot(),
+            },
+          };
+        }
+      }
+      attempts += 1;
+      const result = await this.executeOnce(name, args, options);
+      last = result;
+      if (breaker !== undefined) {
+        if (result.decision === "allow") breaker.recordSuccess();
+        else if (result.decision === "error" || result.decision === "timeout") {
+          breaker.recordFailure();
+        } else breaker.releaseProbe();
+      }
+      this.annotateAudit(result.auditSeq, {
+        attempt,
+        maxAttempts,
+        ...(breaker !== undefined ? { circuitState: breaker.snapshot().state } : {}),
+      });
+      if (result.ok) break;
+      if (retry === undefined) break;
+      if (!isRetryable(result, retry)) {
+        stoppedReason = "non-retryable";
+        break;
+      }
+      if (attempt >= maxAttempts) {
+        stoppedReason = "attempts-exhausted";
+        break;
+      }
+      if (breaker !== undefined && breaker.snapshot().state === "open") {
+        stoppedReason = "circuit-open";
+        break;
+      }
+      const delay = backoffDelayMs(retry, attempt, this.randomFn);
+      delaysMs.push(delay);
+      try {
+        await this.sleepFn(delay);
+      } catch {
+        stoppedReason = "backoff-error";
+        break;
+      }
+    }
+
+    const final = last as ExecutionResult;
+    return {
+      ...final,
+      resilience: {
+        attempts,
+        delaysMs,
+        ...(retry !== undefined && !final.ok && stoppedReason !== undefined
+          ? { stoppedReason }
+          : {}),
+        ...(breaker !== undefined ? { circuit: breaker.snapshot() } : {}),
+      },
+    };
+  }
+
+  /** Attach the per-attempt resilience record to a just-written audit entry. */
+  private annotateAudit(seq: number, resilience: ResilienceAudit): void {
+    const entry = this.audit[this.audit.length - 1];
+    if (entry !== undefined && entry.seq === seq) entry.resilience = resilience;
+  }
+
+  /** One gated execution attempt; `execute` wraps this with resilience. */
+  private async executeOnce(name: string, args: unknown, options: ExecuteOptions = {}): Promise<ExecutionResult> {
     const startedAt = this.now();
     const sessionId = options.sessionId;
     const sessionState =
@@ -1569,6 +1829,7 @@ export class ToolCallSandbox {
       let budgetDimension: BudgetDimension | undefined;
       let estimated: EstimatedBudget = zero;
       let projectedBudget: BudgetSnapshot | undefined;
+      let circuit: CircuitSnapshot | undefined;
 
       const tool = malformed ? undefined : this.tools.get(toolName);
       if (malformed) {
@@ -1591,8 +1852,21 @@ export class ToolCallSandbox {
           capabilities = this.capabilityGateEnabled
             ? [...(tool.capabilities ?? ["destructive"])]
             : undefined;
+          // Circuit breaker preview: peek only, never claim the
+          // half-open probe. An open breaker (or a probe already in
+          // flight) denies exactly as execution would fail fast,
+          // before capability/approval and budget. Retry estimates
+          // stay per-attempt; the reason names the attempt ceiling.
+          const breaker = this.breakers.get(toolName);
+          circuit = breaker?.snapshot();
+          const claim = breaker?.peek();
           const action = this.capabilityGateEnabled ? this.effectiveAction(tool) : "allow";
-          if (action === "deny") {
+          if (claim !== undefined && !claim.allowed) {
+            errorCode = "CIRCUIT_OPEN";
+            reason = claim.probeInFlight
+              ? `circuit breaker for tool "${toolName}" is half-open and its probe call is already in flight`
+              : `circuit breaker for tool "${toolName}" is open; retry after ${claim.retryAfterMs ?? 0}ms`;
+          } else if (action === "deny") {
             errorCode = "CAPABILITY_DENIED";
             reason = `tool "${toolName}" (${(tool.capabilities ?? ["destructive"]).join(", ")}) is denied by capability policy`;
           } else {
@@ -1654,6 +1928,13 @@ export class ToolCallSandbox {
         }
       }
 
+      const retryPolicy = (tool?.resilience as NormalizedResiliencePolicy | undefined)?.retry;
+      if (verdict !== "deny" && retryPolicy !== undefined && retryPolicy.maxAttempts > 1) {
+        reason += `; retry policy allows up to ${retryPolicy.maxAttempts} attempts, estimate is per attempt`;
+      }
+      if (verdict !== "deny" && circuit?.state === "half-open") {
+        reason += "; circuit breaker is half-open, execution would be its probe call";
+      }
       reason = scrub(reason);
       this.planSeq += 1;
       const auditEntry: PlanAuditEntry = {
@@ -1668,6 +1949,7 @@ export class ToolCallSandbox {
         ...(capabilities !== undefined ? { capabilities: [...capabilities] } : {}),
         estimated: { ...estimated },
         redactions: { ...redactions, byCategory: { ...redactions.byCategory } },
+        ...(circuit !== undefined ? { circuit: { ...circuit } } : {}),
       };
       this.planAudit.push(auditEntry);
       while (this.planAudit.length > this.auditCapacity) this.planAudit.shift();
@@ -1688,6 +1970,7 @@ export class ToolCallSandbox {
         estimated,
         ...(projectedBudget !== undefined ? { projectedBudget } : {}),
         auditSeq: auditEntry.seq,
+        ...(circuit !== undefined ? { circuit: { ...circuit } } : {}),
       };
     });
 

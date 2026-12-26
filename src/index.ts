@@ -31,6 +31,24 @@ export {
   type ToolHandler,
 } from "./sandbox.js";
 export {
+  CircuitBreaker,
+  backoffDelayMs,
+  isRetryable,
+  normalizeResilience,
+  type CircuitBreakerPolicy,
+  type CircuitClaim,
+  type CircuitSnapshot,
+  type CircuitState,
+  type NormalizedCircuitBreakerPolicy,
+  type NormalizedResiliencePolicy,
+  type NormalizedRetryPolicy,
+  type ResilienceAudit,
+  type ResiliencePolicy,
+  type ResilienceReport,
+  type ResilienceStopReason,
+  type RetryPolicy,
+} from "./resilience.js";
+export {
   executeSaga,
   type Compensation,
   type SagaCompensationOutcome,
