@@ -78,6 +78,18 @@ export type { RedactionCategory, RedactionMode, RedactionSummary } from "./redac
  * consecutive handler failures and admits a single half-open probe
  * after its reset window. See `resilience.ts` for exact semantics.
  *
+ * A handler may instead return an `AsyncIterable<string>` for
+ * streaming output (log tailing, generative tools): chunks are
+ * redacted incrementally — a trailing risky suffix is held back so a
+ * secret split across chunks is still scrubbed whole — delivered as
+ * they clear, and charged per delivered byte against the same
+ * output cap / session byte budget. Exhausting that budget
+ * mid-stream cuts the stream off with `STREAM_BUDGET_EXHAUSTED`
+ * instead of silently truncating at the end; timeout and caller
+ * cancellation close the iterator the same way. Consume via
+ * `executeStream()` or the `onChunk` execute option; plain
+ * `execute()` collects the delivered text into `output`.
+ *
  * This is a guardrail layer, not OS isolation: it does not protect
  * against malicious code running in the same process. See README.
  */
@@ -91,7 +103,58 @@ export interface ToolContext {
   sessionId?: string;
 }
 
+/**
+ * Handler result: any JSON-serializable value (or a string, delivered
+ * as-is), or an `AsyncIterable<string>` for streaming output. A
+ * streaming handler's chunks pass through incremental redaction and
+ * per-byte budget charging; see `executeStream`.
+ */
 export type ToolHandler = (args: Record<string, unknown>, ctx: ToolContext) => Promise<unknown> | unknown;
+
+/**
+ * Characters of trailing stream text held back before delivery in
+ * strict redaction mode. The sandbox holds the trailing "risky
+ * suffix" — a token run, a secret-named assignment, a `Bearer`
+ * prefix, an unterminated PEM block — that a later chunk could
+ * complete into a credential shape, so a secret split across chunks
+ * is scrubbed whole instead of leaking its first half. The hold is
+ * capped at this window: a risky suffix longer than the window is
+ * delivered from the front anyway, so a credential shape longer
+ * than the window split at the wrong point is a known residual
+ * risk (see README honest boundaries).
+ */
+export const STREAM_REDACTION_WINDOW_CHARS = 256;
+
+/** One delivered slice of a streaming tool's output, post-redaction. */
+export interface StreamChunk {
+  /** Delivery order, starting at 0. Slices need not match handler chunks. */
+  index: number;
+  text: string;
+  /** UTF-8 byte length of `text`. */
+  bytes: number;
+  /** Cumulative delivered bytes including this slice. */
+  cumulativeBytes: number;
+}
+
+/** Why a stream stopped before its handler finished. */
+export type StreamCutoff = "budget" | "timeout" | "cancelled" | "error";
+
+/** Streaming accounting recorded on the result and the audit entry. */
+export interface StreamAudit {
+  /** Chunks the handler produced (consumed by the sandbox). */
+  sourceChunks: number;
+  /** Slices delivered to the caller (after redaction holdback). */
+  deliveredChunks: number;
+  /** Post-redaction bytes delivered; charged to the session budget. */
+  deliveredBytes: number;
+  /** Present when the stream was cut off before the handler finished. */
+  cutoff?: StreamCutoff;
+}
+
+/** Events from `executeStream`: delivered slices, then the final result. */
+export type StreamEvent =
+  | { type: "chunk"; chunk: StreamChunk }
+  | { type: "done"; result: ExecutionResult };
 
 /**
  * What a tool can do to the world, declared by its author. A tool may
@@ -287,6 +350,23 @@ export interface ExecuteOptions {
   maxOutputBytes?: number;
   /** Run inside a session opened with `openSession`; quotas apply. */
   sessionId?: string;
+  /**
+   * Caller cancellation. Aborting forwards to the handler's
+   * `ctx.signal`, closes a streaming handler's iterator, and ends
+   * the call with `CANCELLED` (bytes already delivered stay
+   * delivered and charged). An already-aborted signal fails the
+   * call before the handler runs and charges nothing.
+   */
+  signal?: AbortSignal;
+  /**
+   * Incremental delivery for streaming handlers: called with each
+   * post-redaction slice as it clears the holdback, in order.
+   * Awaited, so a slow consumer applies backpressure (the per-call
+   * timeout still applies). Throwing stops the stream with
+   * `STREAM_CONSUMER_ERROR`. With a retry policy, slices are
+   * delivered per attempt, so a retried stream can re-deliver.
+   */
+  onChunk?: (chunk: StreamChunk) => void | Promise<void>;
 }
 
 export interface AuditEntry {
@@ -311,6 +391,8 @@ export interface AuditEntry {
   redactions: RedactionSummary;
   /** Attempt record, present when the tool declares resilience. */
   resilience?: ResilienceAudit;
+  /** Streaming accounting, present when the handler streamed. */
+  stream?: StreamAudit;
 }
 
 export interface ExecutionResult {
@@ -345,6 +427,13 @@ export interface ExecutionResult {
    * earlier attempts have their own entries.
    */
   resilience?: ResilienceReport;
+  /**
+   * Streaming accounting, present when the handler returned an
+   * `AsyncIterable<string>`. `output` holds the delivered text
+   * (the full stream on success, the delivered prefix on cutoff)
+   * and `outputBytes` the delivered byte count.
+   */
+  stream?: StreamAudit;
 }
 
 
@@ -497,6 +586,86 @@ export function hashArgs(args: unknown): string {
 }
 
 const TIMEOUT_MARKER = Symbol("sandbox-timeout");
+const CANCELLED_MARKER = Symbol("sandbox-cancelled");
+
+/** Unterminated PEM blocks are held whole up to this many characters. */
+const STREAM_PEM_HOLD_CAP_CHARS = 16_384;
+
+function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as AsyncIterable<unknown>)[Symbol.asyncIterator] === "function"
+  );
+}
+
+/** Longest prefix of `text` fitting `maxBytes` UTF-8 bytes, never splitting a code point. */
+function truncateToBytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let bytes = Buffer.from(text, "utf8").subarray(0, maxBytes);
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  while (bytes.length > 0) {
+    try {
+      return decoder.decode(bytes);
+    } catch {
+      bytes = bytes.subarray(0, bytes.length - 1);
+    }
+  }
+  return "";
+}
+
+const STREAM_TOKEN_SUFFIX = /[A-Za-z0-9][A-Za-z0-9._~+/=-]*$/;
+const STREAM_KEYWORD_SUFFIX =
+  /\b(?:bearer\s+[A-Za-z0-9._~+/=-]*|bearer\s*|(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret|password|passwd)\b"?\s*(?:[:=]\s*"?[^\s",}\]]*)?)$/i;
+const STREAM_DASH_SUFFIX = /-{2,}[A-Za-z0-9 ]*$/;
+
+/**
+ * Start index of the trailing risky suffix of `pending`: text a later
+ * chunk could complete into a credential shape. Everything before it
+ * is safe to redact and deliver now; the suffix stays raw in the
+ * holdback so the completed shape is scrubbed whole (redacting a
+ * partial `sk-…` early would placeholder the head and leak the tail
+ * fragment when it arrives). `pem` marks an unterminated PEM block,
+ * held whole up to a larger cap than the general window.
+ */
+function streamHoldFrom(pending: string): { holdFrom: number; pem: boolean } {
+  let holdFrom = pending.length;
+  let pem = false;
+  const pemStart = pending.lastIndexOf("-----BEGIN");
+  if (pemStart >= 0) {
+    const rest = pending.slice(pemStart);
+    if (
+      /PRIVATE KEY-----/.test(rest) &&
+      !/-----END [A-Z0-9 ]*PRIVATE KEY-----/.test(rest)
+    ) {
+      holdFrom = pemStart;
+      pem = true;
+    }
+  }
+  for (const pattern of [STREAM_TOKEN_SUFFIX, STREAM_KEYWORD_SUFFIX, STREAM_DASH_SUFFIX]) {
+    const match = pattern.exec(pending);
+    if (match !== null) holdFrom = Math.min(holdFrom, match.index);
+  }
+  return { holdFrom, pem };
+}
+
+/**
+ * Close a stream iterator, bounded: a generator stuck in an await
+ * that ignores the abort signal must not hang the verdict, so the
+ * `return()` call is raced against a short grace period. The call
+ * itself is always made; cleanup inside the handler may land later.
+ */
+async function closeStreamIterator(iterator: AsyncIterator<unknown>): Promise<void> {
+  if (typeof iterator.return !== "function") return;
+  try {
+    await Promise.race([
+      Promise.resolve().then(() => iterator.return?.()),
+      new Promise<void>((resolve) => setTimeout(resolve, 250)),
+    ]);
+  } catch {
+    // Handler cleanup errors do not change the stream verdict.
+  }
+}
 
 /** Tolerance so fractional cost units do not drift over a limit on float error. */
 const COST_EPSILON = 1e-9;
@@ -930,6 +1099,7 @@ export class ToolCallSandbox {
         : {}),
       redactions: { ...entry.redactions, byCategory: { ...entry.redactions.byCategory } },
       ...(entry.resilience !== undefined ? { resilience: { ...entry.resilience } } : {}),
+      ...(entry.stream !== undefined ? { stream: { ...entry.stream } } : {}),
     }));
   }
 
@@ -1071,9 +1241,11 @@ export class ToolCallSandbox {
           }
         : {}),
       redactions: { ...redactions, byCategory: { ...redactions.byCategory } },
+      ...(partial.stream !== undefined ? { stream: { ...partial.stream } } : {}),
     });
     return {
       ...cleanPartial,
+      ...(partial.stream !== undefined ? { stream: { ...partial.stream } } : {}),
       tool,
       durationMs,
       auditSeq: entry.seq,
@@ -1325,6 +1497,26 @@ export class ToolCallSandbox {
       );
     }
 
+    // Caller cancellation before anything is charged or asked: an
+    // already-aborted signal fails closed with no handler run, no
+    // approval ask, and no budget charge.
+    if (options.signal?.aborted) {
+      return this.finish(
+        startedAt,
+        name,
+        args,
+        {
+          ok: false,
+          decision: "error",
+          truncated: false,
+          outputBytes: 0,
+          errorCode: "CANCELLED",
+          errorMessage: `tool "${name}" was cancelled by the caller before execution`,
+        },
+        zeroCtx,
+      );
+    }
+
     // Gate 3: capability policy and human approval. Runs after
     // validation (the approver only sees well-formed calls) and
     // before budget reservation and the concurrency slot, so a
@@ -1544,6 +1736,17 @@ export class ToolCallSandbox {
     const timeoutMs = options.timeoutMs ?? tool.timeoutMs ?? this.defaultTimeoutMs;
     const maxOutputBytes = options.maxOutputBytes ?? tool.maxOutputBytes ?? this.defaultMaxOutputBytes;
     const controller = new AbortController();
+    // Caller cancellation forwards into the handler's signal; the
+    // flag distinguishes it from the sandbox's own timeout abort.
+    let callerCancelled = false;
+    const onCallerAbort = (): void => {
+      callerCancelled = true;
+      controller.abort();
+    };
+    if (options.signal !== undefined) {
+      if (options.signal.aborted) callerCancelled = true;
+      else options.signal.addEventListener("abort", onCallerAbort, { once: true });
+    }
 
     // Reserve budget synchronously with the concurrency slot, before
     // any await, so concurrent calls cannot both pass the same quota.
@@ -1584,6 +1787,7 @@ export class ToolCallSandbox {
 
     this.active += 1;
     try {
+      const handlerStartedRealMs = Date.now();
       const handlerPromise = Promise.resolve().then(() =>
         tool.handler(args as Record<string, unknown>, {
           signal: controller.signal,
@@ -1602,13 +1806,42 @@ export class ToolCallSandbox {
           reject(TIMEOUT_MARKER);
         }, timeoutMs);
       });
+      const cancelPromise = new Promise<never>((_resolve, reject) => {
+        if (options.signal === undefined) return;
+        if (options.signal.aborted) reject(CANCELLED_MARKER);
+        else {
+          options.signal.addEventListener("abort", () => reject(CANCELLED_MARKER), {
+            once: true,
+          });
+        }
+      });
+      // The losing side of the race must not surface later.
+      timeoutPromise.catch(() => undefined);
+      cancelPromise.catch(() => undefined);
 
       let raw: unknown;
       try {
-        raw = await Promise.race([handlerPromise, timeoutPromise]);
+        raw = await Promise.race([handlerPromise, timeoutPromise, cancelPromise]);
       } catch (err) {
         // The handler ran, so calls and cost stay charged; no bytes delivered.
         settleBytes(0);
+        if (err === CANCELLED_MARKER) {
+          return this.finish(
+            startedAt,
+            name,
+            args,
+            {
+              ok: false,
+              decision: "error",
+              truncated: false,
+              outputBytes: 0,
+              errorCode: "CANCELLED",
+              errorMessage: `tool "${name}" was cancelled by the caller`,
+            },
+            executedCtx(0),
+            capabilityCtx,
+          );
+        }
         if (err === TIMEOUT_MARKER) {
           return this.finish(
             startedAt,
@@ -1645,6 +1878,28 @@ export class ToolCallSandbox {
         );
       } finally {
         if (timer !== undefined) clearTimeout(timer);
+      }
+
+      // Streaming handler: consume chunk by chunk with incremental
+      // redaction and per-byte budget charging. The per-call
+      // deadline runs from handler start, not from first chunk.
+      if (isAsyncIterable(raw)) {
+        return await this.consumeStream({
+          startedAt,
+          name,
+          args,
+          iterable: raw,
+          effectiveMaxOutputBytes,
+          timeoutMs,
+          deadlineRealMs: handlerStartedRealMs + timeoutMs,
+          controller,
+          callerSignal: options.signal,
+          isCallerCancelled: () => callerCancelled,
+          onChunk: options.onChunk,
+          settleBytes,
+          executedCtx,
+          capabilityCtx,
+        });
       }
 
       // Serialize and bound the output. In a session the
@@ -1718,8 +1973,360 @@ export class ToolCallSandbox {
       // Safety net for unexpected throws: never leak a byte reservation.
       settleBytes(0);
       this.active -= 1;
+      options.signal?.removeEventListener("abort", onCallerAbort);
     }
   }
+
+  /**
+   * Consume a streaming handler's `AsyncIterable<string>` under the
+   * same gates the call already passed. Chunks accumulate in a raw
+   * holdback; everything before the trailing risky suffix (see
+   * `streamHoldFrom`) is redacted and delivered, so a credential
+   * split across chunks is scrubbed whole. Delivered bytes charge
+   * against the effective output cap (already tightened to the
+   * session's remaining byte allowance): a slice that would cross
+   * the cap is delivered up to the cap and the stream is then cut
+   * off with `STREAM_BUDGET_EXHAUSTED` — landing exactly on the cap
+   * at end-of-stream is success, landing on it with data still
+   * pending is the cutoff. Timeout, caller cancellation, handler
+   * error, a non-string chunk, and a throwing `onChunk` consumer
+   * likewise close the iterator (`return()` is always called) and
+   * report the delivered prefix in `output`, with delivered
+   * chunks/bytes on the result and audit entry.
+   */
+  private async consumeStream(ctx: {
+    startedAt: number;
+    name: string;
+    args: unknown;
+    iterable: AsyncIterable<unknown>;
+    effectiveMaxOutputBytes: number;
+    timeoutMs: number;
+    deadlineRealMs: number;
+    controller: AbortController;
+    callerSignal?: AbortSignal | undefined;
+    isCallerCancelled: () => boolean;
+    onChunk?: ((chunk: StreamChunk) => void | Promise<void>) | undefined;
+    settleBytes: (deliveredBytes: number) => void;
+    executedCtx: (deliveredBytes: number) =>
+      | {
+          sessionId: string;
+          state: SessionState;
+          charged: { calls: number; outputBytes: number; costUnits: number };
+        }
+      | undefined;
+    capabilityCtx?: { capabilities: ToolCapability[]; approval?: ApprovalAudit } | undefined;
+  }): Promise<ExecutionResult> {
+    const iterator = ctx.iterable[Symbol.asyncIterator]();
+    const strict = this.redactionModeFor(ctx.name) === "strict";
+    const redactions = emptyRedactionSummary(strict ? "strict" : "off");
+    let pending = "";
+    const deliveredParts: string[] = [];
+    let deliveredBytes = 0;
+    let deliveredChunks = 0;
+    let sourceChunks = 0;
+
+    const streamAudit = (cutoff?: StreamCutoff): StreamAudit => ({
+      sourceChunks,
+      deliveredChunks,
+      deliveredBytes,
+      ...(cutoff !== undefined ? { cutoff } : {}),
+    });
+    const finishStream = (
+      partial: {
+        ok: boolean;
+        decision: Decision;
+        truncated: boolean;
+        errorCode?: string;
+        errorMessage?: string;
+      },
+      cutoff?: StreamCutoff,
+    ): ExecutionResult => {
+      ctx.settleBytes(deliveredBytes);
+      return this.finish(
+        ctx.startedAt,
+        ctx.name,
+        ctx.args,
+        {
+          ...partial,
+          output: deliveredParts.join(""),
+          outputBytes: deliveredBytes,
+          stream: streamAudit(cutoff),
+        },
+        ctx.executedCtx(deliveredBytes),
+        ctx.capabilityCtx,
+        redactions,
+      );
+    };
+    // Race one awaitable step against the deadline and caller
+    // cancellation. The losing side is silenced; the verdict stands.
+    const raceDeadline = async <T>(step: Promise<T>): Promise<T> => {
+      step.catch(() => undefined);
+      const remainingMs = ctx.deadlineRealMs - Date.now();
+      if (ctx.isCallerCancelled() || ctx.callerSignal?.aborted) throw CANCELLED_MARKER;
+      if (remainingMs <= 0) throw TIMEOUT_MARKER;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(TIMEOUT_MARKER), remainingMs);
+      });
+      timeout.catch(() => undefined);
+      const cancelled = new Promise<never>((_resolve, reject) => {
+        if (ctx.callerSignal === undefined) return;
+        ctx.callerSignal.addEventListener("abort", () => reject(CANCELLED_MARKER), {
+          once: true,
+        });
+      });
+      cancelled.catch(() => undefined);
+      try {
+        return await Promise.race([step, timeout, cancelled]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
+    const cutoffResult = async (
+      cutoff: StreamCutoff,
+      errorCode: string,
+      errorMessage: string,
+      decision: Decision = "error",
+    ): Promise<ExecutionResult> => {
+      ctx.controller.abort();
+      await closeStreamIterator(iterator);
+      return finishStream(
+        { ok: false, decision, truncated: true, errorCode, errorMessage },
+        cutoff,
+      );
+    };
+
+    // Deliver one redacted slice, charging its bytes. Returns a
+    // finished result when delivery itself ends the stream (budget
+    // cutoff with data still pending, consumer error, timeout or
+    // cancellation while the consumer applies backpressure).
+    const deliver = async (
+      text: string,
+      morePending: boolean,
+    ): Promise<ExecutionResult | undefined> => {
+      if (text.length === 0) return undefined;
+      const remaining = ctx.effectiveMaxOutputBytes - deliveredBytes;
+      const slice = truncateToBytes(text, Math.max(0, remaining));
+      const sliceBytes = Buffer.byteLength(slice, "utf8");
+      const overCap = sliceBytes < Buffer.byteLength(text, "utf8");
+      if (slice.length > 0) {
+        deliveredParts.push(slice);
+        deliveredBytes += sliceBytes;
+        deliveredChunks += 1;
+        if (ctx.onChunk !== undefined) {
+          try {
+            await raceDeadline(
+              Promise.resolve().then(() =>
+                ctx.onChunk?.({
+                  index: deliveredChunks - 1,
+                  text: slice,
+                  bytes: sliceBytes,
+                  cumulativeBytes: deliveredBytes,
+                }),
+              ),
+            );
+          } catch (err) {
+            if (err === TIMEOUT_MARKER) {
+              return cutoffResult(
+                "timeout",
+                "TIMEOUT",
+                `tool "${ctx.name}" exceeded its ${ctx.timeoutMs}ms timeout`,
+                "timeout",
+              );
+            }
+            if (err === CANCELLED_MARKER) {
+              return cutoffResult(
+                "cancelled",
+                "CANCELLED",
+                `tool "${ctx.name}" was cancelled by the caller`,
+              );
+            }
+            const message = err instanceof Error ? err.message : String(err);
+            return cutoffResult(
+              "error",
+              "STREAM_CONSUMER_ERROR",
+              `stream consumer for tool "${ctx.name}" failed (${message})`,
+            );
+          }
+        }
+      }
+      if (overCap || (morePending && deliveredBytes >= ctx.effectiveMaxOutputBytes)) {
+        return cutoffResult(
+          "budget",
+          "STREAM_BUDGET_EXHAUSTED",
+          `tool "${ctx.name}" stream cut off: output budget of ${ctx.effectiveMaxOutputBytes} bytes exhausted after ${deliveredChunks} delivered chunk${deliveredChunks === 1 ? "" : "s"}`,
+        );
+      }
+      return undefined;
+    };
+
+    // Redact and deliver everything in the holdback that is safe to
+    // release. On the final flush the whole remainder goes.
+    const flush = async (final: boolean): Promise<ExecutionResult | undefined> => {
+      let deliverableEnd: number;
+      if (final || !strict) {
+        deliverableEnd = pending.length;
+      } else {
+        const { holdFrom, pem } = streamHoldFrom(pending);
+        const windowFloor =
+          pem && pending.length - holdFrom <= STREAM_PEM_HOLD_CAP_CHARS
+            ? holdFrom
+            : pending.length - STREAM_REDACTION_WINDOW_CHARS;
+        deliverableEnd = Math.max(holdFrom, windowFloor, 0);
+      }
+      if (deliverableEnd <= 0) {
+        // Nothing safe to release yet; but a full budget with data
+        // still held is already the cutoff.
+        if (!final && pending.length > 0 && deliveredBytes >= ctx.effectiveMaxOutputBytes) {
+          return cutoffResult(
+            "budget",
+            "STREAM_BUDGET_EXHAUSTED",
+            `tool "${ctx.name}" stream cut off: output budget of ${ctx.effectiveMaxOutputBytes} bytes exhausted after ${deliveredChunks} delivered chunk${deliveredChunks === 1 ? "" : "s"}`,
+          );
+        }
+        return undefined;
+      }
+      const head = pending.slice(0, deliverableEnd);
+      pending = pending.slice(deliverableEnd);
+      let text = head;
+      if (strict) {
+        const scrubbed = redactSecrets(head);
+        text = scrubbed.text;
+        mergeRedactionSummaries(redactions, scrubbed.summary);
+      }
+      return deliver(text, pending.length > 0);
+    };
+
+    for (;;) {
+      let step: IteratorResult<unknown>;
+      try {
+        step = await raceDeadline(
+          Promise.resolve().then(() => iterator.next()),
+        );
+      } catch (err) {
+        if (err === TIMEOUT_MARKER) {
+          return cutoffResult(
+            "timeout",
+            "TIMEOUT",
+            `tool "${ctx.name}" exceeded its ${ctx.timeoutMs}ms timeout`,
+            "timeout",
+          );
+        }
+        if (err === CANCELLED_MARKER) {
+          return cutoffResult(
+            "cancelled",
+            "CANCELLED",
+            `tool "${ctx.name}" was cancelled by the caller`,
+          );
+        }
+        const code = err instanceof ToolError ? err.code : "TOOL_ERROR";
+        const message = err instanceof Error ? err.message : String(err);
+        return cutoffResult("error", code, message);
+      }
+      if (step.done) break;
+      sourceChunks += 1;
+      if (typeof step.value !== "string") {
+        return cutoffResult(
+          "error",
+          "STREAM_CHUNK_NOT_STRING",
+          `tool "${ctx.name}" yielded a non-string stream chunk (${typeof step.value})`,
+        );
+      }
+      pending += step.value;
+      const ended = await flush(false);
+      if (ended !== undefined) return ended;
+    }
+
+    const ended = await flush(true);
+    if (ended !== undefined) return ended;
+    return finishStream({ ok: true, decision: "allow", truncated: false });
+  }
+
+  /**
+   * Streaming consumption of one gated call: yields each delivered
+   * slice as it clears redaction, then a final `done` event with
+   * the `ExecutionResult`. Breaking out of the iteration cancels
+   * the call (the handler's signal aborts, its iterator is closed,
+   * and the audit entry records the cancellation with the bytes
+   * delivered so far). A non-streaming handler yields its whole
+   * output as a single chunk. All `execute` options apply;
+   * `onChunk` is driven by the generator and must not be passed.
+   */
+  async *executeStream(
+    name: string,
+    args: unknown,
+    options: ExecuteOptions = {},
+  ): AsyncGenerator<StreamEvent> {
+    const controller = new AbortController();
+    const onCallerAbort = (): void => controller.abort();
+    if (options.signal !== undefined) {
+      if (options.signal.aborted) controller.abort();
+      else options.signal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+    const queue: StreamChunk[] = [];
+    let notify: (() => void) | undefined;
+    const wake = (): void => {
+      const pending = notify;
+      notify = undefined;
+      pending?.();
+    };
+    let result: ExecutionResult | undefined;
+    let settled = false;
+    const execution = this.execute(name, args, {
+      ...options,
+      signal: controller.signal,
+      onChunk: (chunk) => {
+        queue.push(chunk);
+        wake();
+      },
+    }).then((final) => {
+      result = final;
+      settled = true;
+      wake();
+      return final;
+    });
+    execution.catch(() => undefined);
+    try {
+      while (!settled || queue.length > 0) {
+        if (queue.length === 0) {
+          await new Promise<void>((resolve) => {
+            notify = resolve;
+          });
+          continue;
+        }
+        const chunk = queue.shift() as StreamChunk;
+        yield { type: "chunk", chunk };
+      }
+      const final = result as ExecutionResult;
+      // Non-streaming handler: surface its output as one chunk so
+      // consumers see a uniform event shape.
+      if (
+        final.stream === undefined &&
+        final.output !== undefined &&
+        final.output.length > 0
+      ) {
+        yield {
+          type: "chunk",
+          chunk: {
+            index: 0,
+            text: final.output,
+            bytes: Buffer.byteLength(final.output, "utf8"),
+            cumulativeBytes: Buffer.byteLength(final.output, "utf8"),
+          },
+        };
+      }
+      yield { type: "done", result: final };
+    } finally {
+      options.signal?.removeEventListener("abort", onCallerAbort);
+      if (!settled) {
+        // Consumer broke out early: cancel and wait for the audit
+        // entry to land before the generator closes.
+        controller.abort();
+        await execution.catch(() => undefined);
+      }
+    }
+  }
+
   /**
    * Dry-run a batch of tool calls: the full pre-execution verdict
    * for each call, with zero side effects.

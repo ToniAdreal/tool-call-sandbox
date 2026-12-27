@@ -1,6 +1,7 @@
 export {
   ToolCallSandbox,
   ToolError,
+  STREAM_REDACTION_WINDOW_CHARS,
   canonicalJson,
   hashArgs,
   type ApprovalAudit,
@@ -25,6 +26,10 @@ export {
   type PlanVerdict,
   type SandboxOptions,
   type SessionBudget,
+  type StreamAudit,
+  type StreamChunk,
+  type StreamCutoff,
+  type StreamEvent,
   type ToolCapability,
   type ToolContext,
   type ToolDefinition,
