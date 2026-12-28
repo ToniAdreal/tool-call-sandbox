@@ -150,6 +150,46 @@ async function main(): Promise<void> {
     );
   }
 
+  // m-of-n quorum approval: a payout needs 2 of 3 named approvers.
+  // The approver callback is asked once per eligible approver; the
+  // call runs as soon as two distinct approvals land, and every
+  // decision received is audited per approver.
+  console.log("\nQuorum approval (payout needs 2 of 3 approvers):");
+  const quorumSandbox = new ToolCallSandbox({
+    capabilityPolicy: {
+      quorum: {
+        tools: {
+          release_payout: { required: 2, approvers: ["alice", "bob", "carol"], windowMs: 60_000 },
+        },
+      },
+    },
+    approver: (request) => {
+      console.log(
+        `  quorum ask: ${request.tool} -> ${request.quorum?.approver} ` +
+          `(${request.quorum?.required}-of-${request.quorum?.eligibleApprovers.length})`,
+      );
+      return { approved: true, approver: request.quorum?.approver ?? "alice", reason: "checked" };
+    },
+  });
+  quorumSandbox.register({
+    name: "release_payout",
+    description: "Release a payout to a seller.",
+    capabilities: ["destructive"],
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      additionalProperties: false,
+      properties: { id: { type: "string" } },
+    },
+    handler: (args) => `payout ${String(args["id"])} released`,
+  });
+  const payout = await quorumSandbox.execute("release_payout", { id: "pay-9" });
+  console.log(
+    `#${payout.auditSeq} release_payout -> ${payout.decision} ${JSON.stringify(payout.output)}` +
+      ` | approvals counted=${payout.approval?.quorum?.approvalsCounted}/${payout.approval?.quorum?.required}` +
+      ` by ${payout.approval?.quorum?.decisions.map((d) => d.approver).join(", ")}`,
+  );
+
   // Saga compensation rollback: reserve + charge succeed, shipping
   // fails, so the completed steps are compensated in reverse order
   // (refund, then release) through the same gates and audit log.

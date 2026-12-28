@@ -179,6 +179,80 @@ export type CapabilityAction = "allow" | "deny" | "requireApproval";
 export interface CapabilityPolicy {
   capabilities?: Partial<Record<ToolCapability, CapabilityAction>>;
   tools?: Record<string, CapabilityAction>;
+  /**
+   * m-of-n quorum approval, per capability class and/or per tool.
+   * A quorum entry tightens its calls to `requireApproval` (it can
+   * never loosen a `deny`); a per-tool quorum wins over capability
+   * quorums, and among capability quorums the highest `required`
+   * wins (ties: the smaller eligible pool, then capability order).
+   */
+  quorum?: {
+    capabilities?: Partial<Record<ToolCapability, QuorumPolicy>>;
+    tools?: Record<string, QuorumPolicy>;
+  };
+}
+
+/**
+ * m-of-n quorum approval policy: `required` (m) distinct eligible
+ * approvers must approve within the approval window before the
+ * handler runs. `approvers` is the eligible pool (n). Approver
+ * identity is caller-declared (the name a decision carries, or the
+ * eligible approver the request was addressed to for a bare
+ * boolean); there is no built-in identity authentication, so the
+ * caller's approver callback must authenticate the human in its
+ * own review surface. Identities are normalized (trimmed,
+ * whitespace-collapsed, lowercased) for eligibility and counting,
+ * so case/whitespace variants of one person never count twice.
+ */
+export interface QuorumPolicy {
+  /** Distinct eligible approvals needed (m), 1..approvers.length. */
+  required: number;
+  /** Eligible approver identities (n), at most 32, distinct after normalization. */
+  approvers: string[];
+  /**
+   * Approval window in milliseconds from the first ask. Defaults
+   * to the sandbox `approvalTimeoutMs`. Expiry before m distinct
+   * approvals fails closed with `APPROVAL_QUORUM_TIMEOUT`.
+   */
+  windowMs?: number;
+}
+
+/** Quorum terms shown to the approver callback for one ask. */
+export interface QuorumRequest {
+  required: number;
+  eligibleApprovers: string[];
+  /** The eligible approver this ask is addressed to. */
+  approver: string;
+  windowMs: number;
+  /** ISO time the window closes; later verdicts are ignored. */
+  expiresAt: string;
+}
+
+/** One approver decision received during a quorum, as audited. */
+export interface QuorumDecisionAudit {
+  approver: string;
+  approved: boolean;
+  reason?: string;
+  decidedAt: string;
+  /** True when this decision counted toward the quorum. */
+  counted: boolean;
+  /** True when the same normalized identity had already decided. */
+  duplicate?: boolean;
+  /** True when the identity is outside the eligible pool. */
+  ineligible?: boolean;
+}
+
+/** Quorum accounting recorded on the approval audit record. */
+export interface QuorumAudit {
+  required: number;
+  eligibleApprovers: string[];
+  windowMs: number;
+  /** Distinct eligible approvals counted when the verdict settled. */
+  approvalsCounted: number;
+  /** Every decision received before the verdict settled, in arrival order. */
+  decisions: QuorumDecisionAudit[];
+  /** True when a retry attempt reused the first attempt's grant. */
+  grantReused?: boolean;
 }
 
 /**
@@ -195,6 +269,13 @@ export interface ApprovalRequest {
   capabilities: ToolCapability[];
   sessionId?: string;
   requestedAt: string;
+  /**
+   * Present on quorum asks: the callback is invoked once per
+   * eligible approver (concurrently), each ask naming who it is
+   * addressed to. Argument values stay out, exactly as in the
+   * single-approver flow.
+   */
+  quorum?: QuorumRequest;
 }
 
 /** Approver verdict: a bare boolean, or a named decision with a reason. */
@@ -217,12 +298,14 @@ export type Approver = (
 export interface ApprovalAudit {
   /** Effective policy action for the call. */
   action: CapabilityAction;
-  outcome: "approved" | "denied" | "timeout" | "unavailable" | "error";
+  outcome: "approved" | "denied" | "timeout" | "unavailable" | "error" | "vetoed";
   capabilities: ToolCapability[];
   argsHash: string;
   approver?: string;
   reason?: string;
   decidedAt: string;
+  /** Quorum accounting, present when a quorum policy governed the ask. */
+  quorum?: QuorumAudit;
 }
 
 export interface ToolDefinition {
@@ -488,6 +571,8 @@ export interface PlanEntry {
   needsApproval: boolean;
   /** For needs-approval calls: whether an approver is configured. */
   approvalAvailable?: boolean;
+  /** Quorum terms that would govern execution, when a quorum applies. */
+  approvalQuorum?: { required: number; eligibleApprovers: string[]; windowMs: number };
   sessionId?: string;
   /** Which dimension ran out, when errorCode is BUDGET_EXHAUSTED. */
   budgetDimension?: BudgetDimension;
@@ -754,12 +839,75 @@ function normalizeCapabilities(
   return CAPABILITIES.filter((capability) => seen.has(capability));
 }
 
+/** Identity key for eligibility/counting: case and spacing never split one person. */
+function normalizeApproverIdentity(identity: string): string {
+  return identity.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+const MAX_QUORUM_APPROVERS = 32;
+
+function validateQuorumPolicy(policy: QuorumPolicy, where: string): QuorumPolicy {
+  if (policy === null || typeof policy !== "object" || Array.isArray(policy)) {
+    throw new ToolError("INVALID_POLICY", `${where} quorum must be an object`);
+  }
+  for (const key of Object.keys(policy)) {
+    if (key !== "required" && key !== "approvers" && key !== "windowMs") {
+      throw new ToolError("INVALID_POLICY", `unknown ${where} quorum field "${key}"`);
+    }
+  }
+  if (!Array.isArray(policy.approvers) || policy.approvers.length === 0) {
+    throw new ToolError("INVALID_POLICY", `${where} quorum approvers must be a non-empty array`);
+  }
+  if (policy.approvers.length > MAX_QUORUM_APPROVERS) {
+    throw new ToolError(
+      "INVALID_POLICY",
+      `${where} quorum approvers must list at most ${MAX_QUORUM_APPROVERS} identities`,
+    );
+  }
+  const seen = new Set<string>();
+  const approvers: string[] = [];
+  for (const approver of policy.approvers) {
+    if (typeof approver !== "string" || approver.trim().length === 0) {
+      throw new ToolError("INVALID_POLICY", `${where} quorum approvers must be non-empty strings`);
+    }
+    const key = normalizeApproverIdentity(approver);
+    if (seen.has(key)) {
+      throw new ToolError(
+        "INVALID_POLICY",
+        `${where} quorum approvers list "${approver.trim()}" more than once (after normalization)`,
+      );
+    }
+    seen.add(key);
+    approvers.push(approver.trim());
+  }
+  if (!Number.isInteger(policy.required) || policy.required < 1) {
+    throw new ToolError("INVALID_POLICY", `${where} quorum required must be an integer >= 1`);
+  }
+  if (policy.required > approvers.length) {
+    throw new ToolError(
+      "INVALID_POLICY",
+      `${where} quorum required (${policy.required}) exceeds eligible approvers (${approvers.length})`,
+    );
+  }
+  if (
+    policy.windowMs !== undefined &&
+    (!Number.isFinite(policy.windowMs) || policy.windowMs <= 0)
+  ) {
+    throw new ToolError("INVALID_POLICY", `${where} quorum windowMs must be a finite number > 0`);
+  }
+  return {
+    required: policy.required,
+    approvers,
+    ...(policy.windowMs !== undefined ? { windowMs: policy.windowMs } : {}),
+  };
+}
+
 function validateCapabilityPolicy(policy: CapabilityPolicy): CapabilityPolicy {
   if (policy === null || typeof policy !== "object" || Array.isArray(policy)) {
     throw new ToolError("INVALID_POLICY", "capabilityPolicy must be an object");
   }
   for (const key of Object.keys(policy)) {
-    if (key !== "capabilities" && key !== "tools") {
+    if (key !== "capabilities" && key !== "tools" && key !== "quorum") {
       throw new ToolError("INVALID_POLICY", `unknown capabilityPolicy field "${key}"`);
     }
   }
@@ -803,7 +951,84 @@ function validateCapabilityPolicy(policy: CapabilityPolicy): CapabilityPolicy {
       tools[toolName] = action as CapabilityAction;
     }
   }
-  return { capabilities, tools };
+  let quorum: CapabilityPolicy["quorum"];
+  if (policy.quorum !== undefined) {
+    if (
+      policy.quorum === null ||
+      typeof policy.quorum !== "object" ||
+      Array.isArray(policy.quorum)
+    ) {
+      throw new ToolError("INVALID_POLICY", "capabilityPolicy.quorum must be an object");
+    }
+    for (const key of Object.keys(policy.quorum)) {
+      if (key !== "capabilities" && key !== "tools") {
+        throw new ToolError("INVALID_POLICY", `unknown capabilityPolicy.quorum field "${key}"`);
+      }
+    }
+    const quorumCapabilities: Partial<Record<ToolCapability, QuorumPolicy>> = {};
+    if (policy.quorum.capabilities !== undefined) {
+      if (
+        policy.quorum.capabilities === null ||
+        typeof policy.quorum.capabilities !== "object" ||
+        Array.isArray(policy.quorum.capabilities)
+      ) {
+        throw new ToolError(
+          "INVALID_POLICY",
+          "capabilityPolicy.quorum.capabilities must be an object",
+        );
+      }
+      for (const [capability, entry] of Object.entries(policy.quorum.capabilities)) {
+        if (!CAPABILITIES.includes(capability as ToolCapability)) {
+          throw new ToolError(
+            "INVALID_POLICY",
+            `unknown capability "${capability}" in quorum policy`,
+          );
+        }
+        quorumCapabilities[capability as ToolCapability] = validateQuorumPolicy(
+          entry as QuorumPolicy,
+          `capability "${capability}"`,
+        );
+      }
+    }
+    const quorumTools: Record<string, QuorumPolicy> = {};
+    if (policy.quorum.tools !== undefined) {
+      if (
+        policy.quorum.tools === null ||
+        typeof policy.quorum.tools !== "object" ||
+        Array.isArray(policy.quorum.tools)
+      ) {
+        throw new ToolError("INVALID_POLICY", "capabilityPolicy.quorum.tools must be an object");
+      }
+      for (const [toolName, entry] of Object.entries(policy.quorum.tools)) {
+        if (toolName.length === 0) {
+          throw new ToolError(
+            "INVALID_POLICY",
+            "capabilityPolicy.quorum.tools keys must be non-empty",
+          );
+        }
+        quorumTools[toolName] = validateQuorumPolicy(entry as QuorumPolicy, `tool "${toolName}"`);
+      }
+    }
+    quorum = { capabilities: quorumCapabilities, tools: quorumTools };
+  }
+  return { capabilities, tools, ...(quorum !== undefined ? { quorum } : {}) };
+}
+
+/** Deep copy of an approval audit record (quorum decisions included). */
+function copyApprovalAudit(approval: ApprovalAudit): ApprovalAudit {
+  return {
+    ...approval,
+    capabilities: [...approval.capabilities],
+    ...(approval.quorum !== undefined
+      ? {
+          quorum: {
+            ...approval.quorum,
+            eligibleApprovers: [...approval.quorum.eligibleApprovers],
+            decisions: approval.quorum.decisions.map((decision) => ({ ...decision })),
+          },
+        }
+      : {}),
+  };
 }
 
 export class ToolCallSandbox {
@@ -985,7 +1210,36 @@ export class ToolCallSandbox {
     }
     const perTool = this.capabilityPolicy?.tools?.[tool.name];
     if (perTool !== undefined) consider(perTool);
+    // A quorum entry tightens to requireApproval; it never loosens a deny.
+    if (this.quorumFor(tool) !== undefined) consider("requireApproval");
     return action;
+  }
+
+  /**
+   * The quorum governing a tool, if any: per-tool entry wins, else
+   * the strictest capability entry (highest required, then smaller
+   * eligible pool, then capability declaration order).
+   */
+  private quorumFor(tool: ToolDefinition): QuorumPolicy | undefined {
+    const quorum = this.capabilityPolicy?.quorum;
+    if (quorum === undefined) return undefined;
+    const perTool = quorum.tools?.[tool.name];
+    if (perTool !== undefined) return perTool;
+    let best: QuorumPolicy | undefined;
+    for (const capability of CAPABILITIES) {
+      if (!(tool.capabilities ?? ["destructive"]).includes(capability)) continue;
+      const candidate = quorum.capabilities?.[capability];
+      if (candidate === undefined) continue;
+      if (
+        best === undefined ||
+        candidate.required > best.required ||
+        (candidate.required === best.required &&
+          candidate.approvers.length < best.approvers.length)
+      ) {
+        best = candidate;
+      }
+    }
+    return best;
   }
 
   /**
@@ -1094,9 +1348,7 @@ export class ToolCallSandbox {
       ...entry,
       ...(entry.budget !== undefined ? { budget: { ...entry.budget } } : {}),
       ...(entry.capabilities !== undefined ? { capabilities: [...entry.capabilities] } : {}),
-      ...(entry.approval !== undefined
-        ? { approval: { ...entry.approval, capabilities: [...entry.approval.capabilities] } }
-        : {}),
+      ...(entry.approval !== undefined ? { approval: copyApprovalAudit(entry.approval) } : {}),
       redactions: { ...entry.redactions, byCategory: { ...entry.redactions.byCategory } },
       ...(entry.resilience !== undefined ? { resilience: { ...entry.resilience } } : {}),
       ...(entry.stream !== undefined ? { stream: { ...entry.stream } } : {}),
@@ -1202,16 +1454,31 @@ export class ToolCallSandbox {
           }
         : {}),
     };
-    const cleanApproval =
+    const cleanApproval: ApprovalAudit | undefined =
       capabilityCtx?.approval !== undefined
         ? {
-            ...capabilityCtx.approval,
-            capabilities: [...capabilityCtx.approval.capabilities],
+            ...copyApprovalAudit(capabilityCtx.approval),
             ...(capabilityCtx.approval.approver !== undefined
               ? { approver: scrub(capabilityCtx.approval.approver) }
               : {}),
             ...(capabilityCtx.approval.reason !== undefined
               ? { reason: scrub(capabilityCtx.approval.reason) }
+              : {}),
+            ...(capabilityCtx.approval.quorum !== undefined
+              ? {
+                  quorum: {
+                    ...capabilityCtx.approval.quorum,
+                    eligibleApprovers:
+                      capabilityCtx.approval.quorum.eligibleApprovers.map(scrub),
+                    decisions: capabilityCtx.approval.quorum.decisions.map((decision) => ({
+                      ...decision,
+                      approver: scrub(decision.approver),
+                      ...(decision.reason !== undefined
+                        ? { reason: scrub(decision.reason) }
+                        : {}),
+                    })),
+                  },
+                }
               : {}),
           }
         : undefined;
@@ -1260,12 +1527,7 @@ export class ToolCallSandbox {
         ? {
             capabilities: [...capabilityCtx.capabilities],
             ...(cleanApproval !== undefined
-              ? {
-                  approval: {
-                    ...cleanApproval,
-                    capabilities: [...cleanApproval.capabilities],
-                  },
-                }
+              ? { approval: copyApprovalAudit(cleanApproval) }
               : {}),
           }
         : {}),
@@ -1337,6 +1599,12 @@ export class ToolCallSandbox {
     let attempts = 0;
     let stoppedReason: ResilienceStopReason | undefined;
     let last: ExecutionResult | undefined;
+    // A quorum grant covers the logical call: it is asked once,
+    // before the first attempt, and retry attempts reuse it (each
+    // attempt's audit record carries the quorum accounting with
+    // grantReused set). Single-approver approval is still asked
+    // per attempt, as before.
+    let quorumGrant: ApprovalAudit | undefined;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       if (breaker !== undefined) {
@@ -1388,8 +1656,20 @@ export class ToolCallSandbox {
         }
       }
       attempts += 1;
-      const result = await this.executeOnce(name, args, options);
+      const result = await this.executeOnce(
+        name,
+        args,
+        options,
+        quorumGrant !== undefined ? { quorumGrant } : undefined,
+      );
       last = result;
+      if (
+        quorumGrant === undefined &&
+        result.approval?.outcome === "approved" &&
+        result.approval.quorum !== undefined
+      ) {
+        quorumGrant = copyApprovalAudit(result.approval);
+      }
       if (breaker !== undefined) {
         if (result.decision === "allow") breaker.recordSuccess();
         else if (result.decision === "error" || result.decision === "timeout") {
@@ -1446,7 +1726,12 @@ export class ToolCallSandbox {
   }
 
   /** One gated execution attempt; `execute` wraps this with resilience. */
-  private async executeOnce(name: string, args: unknown, options: ExecuteOptions = {}): Promise<ExecutionResult> {
+  private async executeOnce(
+    name: string,
+    args: unknown,
+    options: ExecuteOptions = {},
+    internal?: { quorumGrant?: ApprovalAudit },
+  ): Promise<ExecutionResult> {
     const startedAt = this.now();
     const sessionId = options.sessionId;
     const sessionState =
@@ -1538,7 +1823,7 @@ export class ToolCallSandbox {
           outcome: ApprovalAudit["outcome"],
           errorCode: string,
           errorMessage: string,
-          extra?: { approver?: string; reason?: string },
+          extra?: { approver?: string; reason?: string; quorum?: QuorumAudit },
         ): ExecutionResult =>
           this.finish(
             startedAt,
@@ -1560,6 +1845,7 @@ export class ToolCallSandbox {
                 outcome,
                 ...(extra?.approver !== undefined ? { approver: extra.approver } : {}),
                 ...(extra?.reason !== undefined ? { reason: extra.reason } : {}),
+                ...(extra?.quorum !== undefined ? { quorum: extra.quorum } : {}),
                 decidedAt: new Date(this.now()).toISOString(),
               },
             },
@@ -1571,13 +1857,209 @@ export class ToolCallSandbox {
             `tool "${name}" (${capabilities.join(", ")}) is denied by capability policy`,
           );
         }
-        if (this.approver === undefined) {
+        const quorum = this.quorumFor(tool);
+        if (quorum !== undefined && internal?.quorumGrant?.quorum !== undefined) {
+          // Retry attempt: reuse the first attempt's quorum grant
+          // instead of asking every approver again.
+          const grant = copyApprovalAudit(internal.quorumGrant);
+          capabilityCtx = {
+            capabilities,
+            approval: {
+              ...grant,
+              quorum: { ...(grant.quorum as QuorumAudit), grantReused: true },
+            },
+          };
+        } else if (this.approver === undefined) {
           return denyWith(
             "unavailable",
             "APPROVAL_UNAVAILABLE",
             `tool "${name}" (${capabilities.join(", ")}) requires approval but no approver is configured`,
           );
-        }
+        } else if (quorum !== undefined) {
+          const approver = this.approver;
+          const windowMs = quorum.windowMs ?? this.approvalTimeoutMs;
+          const startedMs = this.now();
+          const eligibleKeys = new Set(quorum.approvers.map(normalizeApproverIdentity));
+          const decisions: QuorumDecisionAudit[] = [];
+          const countedKeys = new Set<string>();
+          type QuorumVerdict =
+            | { kind: "approved" }
+            | { kind: "vetoed" | "ineligible"; approver: string; reason?: string }
+            | { kind: "timeout" | "not-reached" }
+            | { kind: "error"; message: string };
+          const verdict = await new Promise<QuorumVerdict>((resolve) => {
+            let settled = false;
+            let pending = quorum.approvers.length;
+            const settle = (value: QuorumVerdict): void => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolve(value);
+            };
+            const timer = setTimeout(() => settle({ kind: "timeout" }), windowMs);
+            for (const asked of quorum.approvers) {
+              const request: ApprovalRequest = {
+                tool: name,
+                argsHash,
+                capabilities: [...capabilities],
+                ...(sessionId !== undefined ? { sessionId } : {}),
+                requestedAt: new Date(startedMs).toISOString(),
+                quorum: {
+                  required: quorum.required,
+                  eligibleApprovers: [...quorum.approvers],
+                  approver: asked,
+                  windowMs,
+                  expiresAt: new Date(startedMs + windowMs).toISOString(),
+                },
+              };
+              Promise.resolve()
+                .then(() => approver(request))
+                .then((decision) => {
+                  // Verdicts after the quorum settled (m reached,
+                  // veto, window expiry) are ignored and never
+                  // execute anything on their own.
+                  if (settled) return;
+                  const malformed =
+                    typeof decision !== "boolean" &&
+                    (decision === null ||
+                      typeof decision !== "object" ||
+                      typeof decision.approved !== "boolean" ||
+                      (decision.approver !== undefined &&
+                        typeof decision.approver !== "string") ||
+                      (decision.reason !== undefined && typeof decision.reason !== "string"));
+                  if (malformed) {
+                    settle({
+                      kind: "error",
+                      message: `approver for tool "${name}" returned a malformed verdict; not executed`,
+                    });
+                    return;
+                  }
+                  const approved =
+                    typeof decision === "boolean" ? decision : decision.approved;
+                  const named =
+                    typeof decision === "boolean" ? undefined : decision.approver?.trim();
+                  const identity = named !== undefined && named.length > 0 ? named : asked;
+                  const reason =
+                    typeof decision === "boolean" ? undefined : decision.reason;
+                  const key = normalizeApproverIdentity(identity);
+                  const decidedAt = new Date(this.now()).toISOString();
+                  if (!eligibleKeys.has(key)) {
+                    decisions.push({
+                      approver: identity,
+                      approved,
+                      ...(reason !== undefined ? { reason } : {}),
+                      decidedAt,
+                      counted: false,
+                      ineligible: true,
+                    });
+                    settle({
+                      kind: "ineligible",
+                      approver: identity,
+                      ...(reason !== undefined ? { reason } : {}),
+                    });
+                    return;
+                  }
+                  if (!approved) {
+                    decisions.push({
+                      approver: identity,
+                      approved: false,
+                      ...(reason !== undefined ? { reason } : {}),
+                      decidedAt,
+                      counted: false,
+                    });
+                    settle({
+                      kind: "vetoed",
+                      approver: identity,
+                      ...(reason !== undefined ? { reason } : {}),
+                    });
+                    return;
+                  }
+                  const duplicate = countedKeys.has(key);
+                  if (!duplicate) countedKeys.add(key);
+                  decisions.push({
+                    approver: identity,
+                    approved: true,
+                    ...(reason !== undefined ? { reason } : {}),
+                    decidedAt,
+                    counted: !duplicate,
+                    ...(duplicate ? { duplicate: true } : {}),
+                  });
+                  pending -= 1;
+                  if (countedKeys.size >= quorum.required) settle({ kind: "approved" });
+                  else if (pending <= 0) settle({ kind: "not-reached" });
+                })
+                .catch((err: unknown) => {
+                  if (settled) return;
+                  const message = err instanceof Error ? err.message : String(err);
+                  settle({
+                    kind: "error",
+                    message: `approver for tool "${name}" failed (${message}); not executed`,
+                  });
+                });
+            }
+          });
+          const quorumAudit: QuorumAudit = {
+            required: quorum.required,
+            eligibleApprovers: [...quorum.approvers],
+            windowMs,
+            approvalsCounted: countedKeys.size,
+            decisions,
+          };
+          if (verdict.kind === "vetoed") {
+            return denyWith(
+              "vetoed",
+              "APPROVAL_VETOED",
+              `approval vetoed by "${verdict.approver}" for tool "${name}" (${capabilities.join(", ")}); not executed`,
+              {
+                approver: verdict.approver,
+                ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}),
+                quorum: quorumAudit,
+              },
+            );
+          }
+          if (verdict.kind === "ineligible") {
+            return denyWith(
+              "denied",
+              "APPROVAL_QUORUM_INELIGIBLE",
+              `approval decision from ineligible approver "${verdict.approver}" for tool "${name}"; not executed`,
+              {
+                approver: verdict.approver,
+                ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}),
+                quorum: quorumAudit,
+              },
+            );
+          }
+          if (verdict.kind === "timeout") {
+            return denyWith(
+              "timeout",
+              "APPROVAL_QUORUM_TIMEOUT",
+              `approval quorum for tool "${name}" reached ${countedKeys.size}/${quorum.required} within ${windowMs}ms; not executed`,
+              { quorum: quorumAudit },
+            );
+          }
+          if (verdict.kind === "not-reached") {
+            return denyWith(
+              "denied",
+              "APPROVAL_QUORUM_NOT_REACHED",
+              `approval quorum for tool "${name}" reached ${countedKeys.size}/${quorum.required} and every eligible approver has responded; not executed`,
+              { quorum: quorumAudit },
+            );
+          }
+          if (verdict.kind === "error") {
+            return denyWith("error", "APPROVAL_ERROR", verdict.message, {
+              quorum: quorumAudit,
+            });
+          }
+          capabilityCtx = {
+            capabilities,
+            approval: {
+              ...auditBase,
+              outcome: "approved",
+              quorum: quorumAudit,
+              decidedAt: new Date(this.now()).toISOString(),
+            },
+          };
+        } else {
         const request: ApprovalRequest = {
           tool: name,
           argsHash,
@@ -1655,6 +2137,7 @@ export class ToolCallSandbox {
             decidedAt: new Date(this.now()).toISOString(),
           },
         };
+        }
       }
     }
 
@@ -2433,6 +2916,7 @@ export class ToolCallSandbox {
       let capabilities: ToolCapability[] | undefined;
       let needsApproval = false;
       let approvalAvailable: boolean | undefined;
+      let approvalQuorum: PlanEntry["approvalQuorum"];
       let budgetDimension: BudgetDimension | undefined;
       let estimated: EstimatedBudget = zero;
       let projectedBudget: BudgetSnapshot | undefined;
@@ -2478,7 +2962,17 @@ export class ToolCallSandbox {
             reason = `tool "${toolName}" (${(tool.capabilities ?? ["destructive"]).join(", ")}) is denied by capability policy`;
           } else {
             needsApproval = action === "requireApproval";
-            if (needsApproval) approvalAvailable = this.approver !== undefined;
+            if (needsApproval) {
+              approvalAvailable = this.approver !== undefined;
+              const quorum = this.quorumFor(tool);
+              if (quorum !== undefined) {
+                approvalQuorum = {
+                  required: quorum.required,
+                  eligibleApprovers: [...quorum.approvers],
+                  windowMs: quorum.windowMs ?? this.approvalTimeoutMs,
+                };
+              }
+            }
             const costUnits = tool.costUnits ?? 1;
             const requestedCap =
               call.maxOutputBytes ?? tool.maxOutputBytes ?? this.defaultMaxOutputBytes;
@@ -2528,6 +3022,9 @@ export class ToolCallSandbox {
                 ? `tool "${toolName}" requires approval before execution`
                 : `tool "${toolName}" would execute`;
             }
+            if (needsApproval && approvalQuorum !== undefined && verdict === "needs-approval") {
+              reason += `; requires ${approvalQuorum.required}-of-${approvalQuorum.eligibleApprovers.length} quorum approval within ${approvalQuorum.windowMs}ms`;
+            }
             if (needsApproval && approvalAvailable === false && verdict === "needs-approval") {
               reason += "; no approver is configured, so execution would fail closed with APPROVAL_UNAVAILABLE";
             }
@@ -2572,6 +3069,7 @@ export class ToolCallSandbox {
         ...(capabilities !== undefined ? { capabilities } : {}),
         needsApproval,
         ...(approvalAvailable !== undefined ? { approvalAvailable } : {}),
+        ...(approvalQuorum !== undefined ? { approvalQuorum } : {}),
         ...(sessionId !== undefined ? { sessionId } : {}),
         ...(budgetDimension !== undefined ? { budgetDimension } : {}),
         estimated,
