@@ -73,6 +73,24 @@ export {
   type RetryPolicy,
 } from "./resilience.js";
 export {
+  TokenBucket,
+  normalizePrincipal,
+  normalizeRateLimitPolicy,
+  normalizeSandboxRateLimit,
+  normalizeToolRateLimit,
+  type NormalizedRateLimitPolicy,
+  type NormalizedSandboxRateLimitPolicy,
+  type PrincipalRateLimitReport,
+  type RateLimitAudit,
+  type RateLimitBucketSnapshot,
+  type RateLimitDimension,
+  type RateLimitPolicy,
+  type RateLimitReport,
+  type SandboxRateLimitPolicy,
+  type TokenBucketPeek,
+  type ToolRateLimitReport,
+} from "./ratelimit.js";
+export {
   executeSaga,
   type Compensation,
   type SagaCompensationOutcome,

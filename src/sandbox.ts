@@ -34,6 +34,18 @@ import {
   type ToolManifest,
   type ToolManifestFingerprint,
 } from "./manifest.js";
+import {
+  TokenBucket,
+  normalizePrincipal,
+  normalizeSandboxRateLimit,
+  normalizeToolRateLimit,
+  type NormalizedRateLimitPolicy,
+  type NormalizedSandboxRateLimitPolicy,
+  type RateLimitAudit,
+  type RateLimitDimension,
+  type RateLimitReport,
+  type SandboxRateLimitPolicy,
+} from "./ratelimit.js";
 
 export type {
   ManifestAudit,
@@ -63,6 +75,19 @@ export type {
 
 export type { RedactionCategory, RedactionMode, RedactionSummary } from "./redact.js";
 
+export type {
+  NormalizedRateLimitPolicy,
+  NormalizedSandboxRateLimitPolicy,
+  PrincipalRateLimitReport,
+  RateLimitAudit,
+  RateLimitBucketSnapshot,
+  RateLimitDimension,
+  RateLimitPolicy,
+  RateLimitReport,
+  SandboxRateLimitPolicy,
+  ToolRateLimitReport,
+} from "./ratelimit.js";
+
 /**
  * In-process tool-call sandbox for LLM agents.
  *
@@ -76,15 +101,19 @@ export type { RedactionCategory, RedactionMode, RedactionSummary } from "./redac
  *   4. capability — declared tool capabilities (read / write / network /
  *                   destructive) are checked against policy; destructive
  *                   calls can require human approval before execution
- *   5. budget     — session quotas (calls / delivered bytes / cost units)
+ *   5. rate limit — per-tool and per-principal token buckets bound
+ *                   call rate; tokens are charged only on admitted
+ *                   calls, so earlier denials spend nothing and a
+ *                   rate-limited call spends no session budget
+ *   6. budget     — session quotas (calls / delivered bytes / cost units)
  *                   are checked and reserved before anything executes
- *   6. concurrency — a hard cap on simultaneous executions
- *   7. timeout    — a per-call deadline, propagated via AbortSignal
- *   8. redaction  — secrets are scrubbed from output, error
+ *   7. concurrency — a hard cap on simultaneous executions
+ *   8. timeout    — a per-call deadline, propagated via AbortSignal
+ *   9. redaction  — secrets are scrubbed from output, error
  *                   messages, and audit free text (strict by
  *                   default; a tool may explicitly opt out, and
  *                   the opt-out itself is written to the audit log)
- *   9. output cap — serialized output is truncated to a byte budget
+ *  10. output cap — serialized output is truncated to a byte budget
  *
  * Every call, allowed or not, produces an audit entry. The audit log
  * stores a SHA-256 hash of the canonicalized arguments, never the
@@ -120,6 +149,14 @@ export type { RedactionCategory, RedactionMode, RedactionSummary } from "./redac
  * `executeStream()` or the `onChunk` execute option; plain
  * `execute()` collects the delivered text into `output`.
  *
+ * Rate limiting is opt-in per dimension: a tool may declare its
+ * own token bucket (`rateLimit`), the sandbox may set a per-tool
+ * default and/or a per-principal bucket keyed on the caller-declared
+ * `principal` execute option (session id as fallback; no identity
+ * under a per-principal policy fails closed). Denials are
+ * `RATE_LIMITED` with the governing dimension and an exact
+ * `retryAfterMs` from the injected clock. See `ratelimit.ts`.
+ *
  * Registration pins each tool's manifest fingerprint (name,
  * description, input schema, capabilities). `refreshTool()` presents
  * an upstream re-listing: an identical manifest swaps the definition
@@ -139,6 +176,8 @@ export interface ToolContext {
   tool: string;
   /** Session the call belongs to, when executed inside one. */
   sessionId?: string;
+  /** Caller-declared principal identity, when one was supplied. */
+  principal?: string;
 }
 
 /**
@@ -306,6 +345,8 @@ export interface ApprovalRequest {
   argsHash: string;
   capabilities: ToolCapability[];
   sessionId?: string;
+  /** Caller-declared principal identity, when one was supplied. */
+  principal?: string;
   requestedAt: string;
   /**
    * Pinned manifest fingerprint of the tool, so the approver knows
@@ -399,6 +440,15 @@ export interface ToolDefinition {
    * resolved) at registration; `listTools()` reports the result.
    */
   resilience?: ResiliencePolicy;
+  /**
+   * Per-tool token-bucket rate limit (burst `capacity`, continuous
+   * `refillPerSecond`), shared by every caller. Overrides the
+   * sandbox `rateLimit.perTool` default; `false` opts this tool out
+   * of that default. Normalized at registration; `listTools()`
+   * reports the effective policy. Not part of the manifest pin:
+   * retuning it via `refreshTool` resets the bucket.
+   */
+  rateLimit?: import("./ratelimit.js").RateLimitPolicy | false;
   handler: ToolHandler;
 }
 
@@ -479,6 +529,13 @@ export interface SandboxOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Injectable randomness in [0, 1] for retry jitter. */
   random?: () => number;
+  /**
+   * Token-bucket rate limits: `perTool` is the default bucket for
+   * every tool (a tool's own `rateLimit` overrides, `false` opts
+   * out), `perPrincipal` is one bucket per caller principal across
+   * all tools. Omit for no rate limiting, as before.
+   */
+  rateLimit?: SandboxRateLimitPolicy;
 }
 
 export interface ExecuteOptions {
@@ -486,6 +543,14 @@ export interface ExecuteOptions {
   maxOutputBytes?: number;
   /** Run inside a session opened with `openSession`; quotas apply. */
   sessionId?: string;
+  /**
+   * Caller-declared principal identity (user, agent, tenant) keying
+   * the per-principal rate-limit bucket and shown to the approver
+   * and handler. Not authenticated by the sandbox. Falls back to
+   * `sessionId` for rate limiting when omitted; a malformed value
+   * (blank, over-long, control characters) denies fail-closed.
+   */
+  principal?: string;
   /**
    * Caller cancellation. Aborting forwards to the handler's
    * `ctx.signal`, closes a streaming handler's iterator, and ends
@@ -531,6 +596,8 @@ export interface AuditEntry {
   stream?: StreamAudit;
   /** Manifest pin state, present for registered tools. */
   manifest?: ManifestAudit;
+  /** Rate-limit accounting, present when a policy applies to the call. */
+  rateLimit?: RateLimitAudit;
 }
 
 export interface ExecutionResult {
@@ -574,6 +641,12 @@ export interface ExecutionResult {
   stream?: StreamAudit;
   /** Manifest pin state, present for registered tools. */
   manifest?: ManifestAudit;
+  /**
+   * Rate-limit accounting, present when a policy applies to the
+   * call. On a `RATE_LIMITED` denial it names the governing
+   * dimension (`limitedBy`) and the exact `retryAfterMs`.
+   */
+  rateLimit?: RateLimitAudit;
 }
 
 
@@ -583,6 +656,8 @@ export interface PlanCall {
   args: unknown;
   /** Session to preview against; overrides the batch-level session. */
   sessionId?: string;
+  /** Principal to preview rate limits against; overrides the batch-level one. */
+  principal?: string;
   /** Per-call output byte cap override, as in `execute`. */
   maxOutputBytes?: number;
 }
@@ -590,6 +665,8 @@ export interface PlanCall {
 export interface PlanOptions {
   /** Default session for calls that do not name their own. */
   sessionId?: string;
+  /** Default principal for calls that do not name their own. */
+  principal?: string;
 }
 
 /**
@@ -646,6 +723,13 @@ export interface PlanEntry {
   circuit?: CircuitSnapshot;
   /** Manifest pin state, present for registered tools. */
   manifest?: ManifestAudit;
+  /**
+   * Simulated rate-limit accounting, present when a policy applies.
+   * `charged` means the simulated bucket spent a token for this
+   * planned call; a `RATE_LIMITED` denial names `limitedBy` and
+   * `retryAfterMs`. Real buckets are never touched by planning.
+   */
+  rateLimit?: RateLimitAudit;
 }
 
 export interface PlanResult {
@@ -696,6 +780,8 @@ export interface PlanAuditEntry {
   circuit?: CircuitSnapshot;
   /** Manifest pin state, present for registered tools. */
   manifest?: ManifestAudit;
+  /** Simulated rate-limit accounting, present when a policy applies. */
+  rateLimit?: RateLimitAudit;
 }
 
 export class ToolError extends Error {
@@ -1118,6 +1204,10 @@ export class ToolCallSandbox {
   private readonly approvalTimeoutMs: number;
   private readonly redactionMode: RedactionMode;
   private readonly breakers = new Map<string, CircuitBreaker>();
+  private readonly rateLimitPolicy: NormalizedSandboxRateLimitPolicy | undefined;
+  private readonly toolBuckets = new Map<string, TokenBucket>();
+  private readonly principalBuckets = new Map<string, TokenBucket>();
+  private readonly toolRateStats = new Map<string, { admitted: number; rejected: number }>();
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly randomFn: () => number;
 
@@ -1155,6 +1245,7 @@ export class ToolCallSandbox {
     if (options.random !== undefined && typeof options.random !== "function") {
       throw new ToolError("INVALID_OPTION", "random must be a function");
     }
+    this.rateLimitPolicy = normalizeSandboxRateLimit(options.rateLimit);
     this.sleepFn =
       options.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     this.randomFn = options.random ?? Math.random;
@@ -1194,6 +1285,7 @@ export class ToolCallSandbox {
       );
     }
     const resilience = normalizeResilience(tool.resilience, tool.name, tool.idempotent);
+    const rateLimit = normalizeToolRateLimit(tool.rateLimit, tool.name);
     const capabilities = normalizeCapabilities(tool.capabilities, tool.name);
     const manifest = toolManifestOf({ ...tool, capabilities });
     const fingerprint = fingerprintToolManifest(manifest);
@@ -1203,8 +1295,10 @@ export class ToolCallSandbox {
       inputSchema: cloneManifestValue(manifest.inputSchema),
       capabilities: [...capabilities],
       ...(resilience !== undefined ? { resilience } : {}),
+      ...(rateLimit !== undefined ? { rateLimit } : {}),
     };
     if (resilience === undefined) delete stored.resilience;
+    if (rateLimit === undefined) delete stored.rateLimit;
     return { stored, manifest, fingerprint };
   }
 
@@ -1223,6 +1317,58 @@ export class ToolCallSandbox {
     if (JSON.stringify(before) === JSON.stringify(after)) return;
     if (after === undefined) this.breakers.delete(name);
     else this.breakers.set(name, new CircuitBreaker(name, after, this.now));
+  }
+
+  /** Effective per-tool bucket policy: tool declaration wins, `false` opts out. */
+  private toolRatePolicy(
+    tool: ToolDefinition,
+  ): NormalizedRateLimitPolicy | undefined {
+    if (tool.rateLimit === false) return undefined;
+    return (
+      (tool.rateLimit as NormalizedRateLimitPolicy | undefined) ??
+      this.rateLimitPolicy?.perTool
+    );
+  }
+
+  private toolBucket(tool: ToolDefinition): TokenBucket | undefined {
+    const policy = this.toolRatePolicy(tool);
+    if (policy === undefined) return undefined;
+    let bucket = this.toolBuckets.get(tool.name);
+    if (bucket === undefined) {
+      bucket = new TokenBucket(policy, this.now());
+      this.toolBuckets.set(tool.name, bucket);
+    }
+    return bucket;
+  }
+
+  private principalBucket(principal: string): TokenBucket | undefined {
+    const policy = this.rateLimitPolicy?.perPrincipal;
+    if (policy === undefined) return undefined;
+    let bucket = this.principalBuckets.get(principal);
+    if (bucket === undefined) {
+      bucket = new TokenBucket(policy, this.now());
+      this.principalBuckets.set(principal, bucket);
+    }
+    return bucket;
+  }
+
+  /**
+   * Keep bucket state coherent across a definition swap, mirroring
+   * `syncBreaker`: an unchanged effective policy keeps its tokens
+   * and counters, an added/removed/retuned policy starts fresh —
+   * carrying a drained bucket across a retune would judge the new
+   * limit by the old one's traffic.
+   */
+  private syncRateBucket(
+    name: string,
+    previous: ToolDefinition,
+    next: ToolDefinition,
+  ): void {
+    const before = this.toolRatePolicy(previous);
+    const after = this.toolRatePolicy(next);
+    if (JSON.stringify(before) === JSON.stringify(after)) return;
+    if (after === undefined) this.toolBuckets.delete(name);
+    else this.toolBuckets.set(name, new TokenBucket(after, this.now()));
   }
 
   private manifestAuditOf(name: string): ManifestAudit | undefined {
@@ -1281,6 +1427,7 @@ export class ToolCallSandbox {
       pinnedAt: at,
       history: [{ type: "pin", at, fingerprint: fingerprint.fingerprint }],
     });
+    this.toolRateStats.set(tool.name, { admitted: 0, rejected: 0 });
     const resilience = stored.resilience as NormalizedResiliencePolicy | undefined;
     if (resilience?.circuitBreaker !== undefined) {
       this.breakers.set(
@@ -1330,6 +1477,7 @@ export class ToolCallSandbox {
       const cleared = state.pending;
       this.tools.set(tool.name, stored);
       this.syncBreaker(tool.name, previous, stored);
+      this.syncRateBucket(tool.name, previous, stored);
       state.pending = undefined;
       state.history.push({
         type: "refresh",
@@ -1518,6 +1666,7 @@ export class ToolCallSandbox {
     const previousFingerprint = state.pinnedFingerprint;
     this.tools.set(name, pending.tool);
     this.syncBreaker(name, previous, pending.tool);
+    this.syncRateBucket(name, previous, pending.tool);
     state.pinned = pending.manifest;
     state.pinnedFingerprint = pending.fingerprint.fingerprint;
     state.pinnedFields = pending.fingerprint.fields;
@@ -1543,11 +1692,14 @@ export class ToolCallSandbox {
     redaction: RedactionMode;
     idempotent: boolean;
     resilience?: NormalizedResiliencePolicy;
+    /** Effective per-tool rate-limit policy, or null when unlimited. */
+    rateLimit: NormalizedRateLimitPolicy | null;
     manifestFingerprint: string;
     manifestStatus: "pinned" | "drifted";
   }> {
-    return [...this.tools.values()].map(
-      ({ name, description, inputSchema, costUnits, capabilities, redaction, idempotent, resilience }) => ({
+    return [...this.tools.values()].map((tool) => {
+      const { name, description, inputSchema, costUnits, capabilities, redaction, idempotent, resilience } = tool;
+      return {
         name,
         description,
         inputSchema: cloneManifestValue(inputSchema),
@@ -1579,8 +1731,77 @@ export class ToolCallSandbox {
               } as NormalizedResiliencePolicy,
             }
           : {}),
-      }),
+        rateLimit: (() => {
+          const policy = this.toolRatePolicy(tool);
+          return policy === undefined ? null : { ...policy };
+        })(),
+      };
+    });
+  }
+
+  /**
+   * Rate-limit accounting for every tool and every principal seen
+   * so far: effective policy, tokens remaining now, and admitted /
+   * rejected counts. Tools are sorted by rejections descending,
+   * then name, so the most-limited tool surfaces first; principals
+   * likewise. Principal identities are reported as declared —
+   * this is the operator's own surface, unlike the audit log,
+   * where the identity is secret-scrubbed.
+   */
+  rateLimitReport(): RateLimitReport {
+    const nowMs = this.now();
+    const tools = [...this.tools.values()].map((tool) => {
+      const policy = this.toolRatePolicy(tool);
+      const stats = this.toolRateStats.get(tool.name) ?? { admitted: 0, rejected: 0 };
+      const bucket = policy === undefined ? undefined : this.toolBucket(tool);
+      return {
+        tool: tool.name,
+        policy: policy === undefined ? null : { ...policy },
+        ...(bucket !== undefined
+          ? { tokensRemaining: bucket.snapshot(nowMs).tokensRemaining }
+          : {}),
+        admitted: stats.admitted,
+        rejected: stats.rejected,
+      };
+    });
+    tools.sort(
+      (a, b) => b.rejected - a.rejected || (a.tool < b.tool ? -1 : a.tool > b.tool ? 1 : 0),
     );
+    const principals = [...this.principalBuckets.entries()].map(([principal, bucket]) => {
+      const snap = bucket.snapshot(nowMs);
+      return {
+        principal,
+        policy: { ...bucket.policy },
+        tokensRemaining: snap.tokensRemaining,
+        admitted: snap.admitted,
+        rejected: snap.rejected,
+      };
+    });
+    principals.sort(
+      (a, b) =>
+        b.rejected - a.rejected ||
+        (a.principal < b.principal ? -1 : a.principal > b.principal ? 1 : 0),
+    );
+    return {
+      tools,
+      principals,
+      totalAdmitted: tools.reduce((sum, t) => sum + t.admitted, 0),
+      totalRejected: tools.reduce((sum, t) => sum + t.rejected, 0),
+    };
+  }
+
+  /**
+   * Reset every rate-limit bucket to full and zero the counters,
+   * forgetting principal buckets entirely. Historical audit
+   * entries are not rewritten.
+   */
+  resetRateLimits(): void {
+    this.toolBuckets.clear();
+    this.principalBuckets.clear();
+    for (const stats of this.toolRateStats.values()) {
+      stats.admitted = 0;
+      stats.rejected = 0;
+    }
   }
 
   /** Breaker snapshot for a tool, or undefined when it has no breaker. */
@@ -1764,6 +1985,7 @@ export class ToolCallSandbox {
       ...(entry.manifest !== undefined
         ? { manifest: copyManifestAudit(entry.manifest) }
         : {}),
+      ...(entry.rateLimit !== undefined ? { rateLimit: { ...entry.rateLimit } } : {}),
     }));
   }
 
@@ -1782,6 +2004,7 @@ export class ToolCallSandbox {
       ...(entry.manifest !== undefined
         ? { manifest: copyManifestAudit(entry.manifest) }
         : {}),
+      ...(entry.rateLimit !== undefined ? { rateLimit: { ...entry.rateLimit } } : {}),
     }));
   }
 
@@ -1827,6 +2050,7 @@ export class ToolCallSandbox {
       | "redactions"
       | "resilience"
       | "manifest"
+      | "rateLimit"
     >,
     budgetCtx?: {
       sessionId: string;
@@ -1836,6 +2060,7 @@ export class ToolCallSandbox {
     },
     capabilityCtx?: { capabilities: ToolCapability[]; approval?: ApprovalAudit },
     outputRedactions?: RedactionSummary,
+    rateAudit?: RateLimitAudit,
   ): ExecutionResult {
     // Redaction, final pass: output was scrubbed before truncation
     // (its counts arrive as outputRedactions); here the remaining
@@ -1898,6 +2123,15 @@ export class ToolCallSandbox {
               : {}),
           }
         : undefined;
+    const cleanRateLimit: RateLimitAudit | undefined =
+      rateAudit !== undefined
+        ? {
+            ...rateAudit,
+            ...(rateAudit.principal !== undefined
+              ? { principal: scrub(rateAudit.principal) }
+              : {}),
+          }
+        : undefined;
     const durationMs = Math.max(0, this.now() - startedAt);
     // Manifest state is derived here, in the one place every
     // verdict path funnels through, so allow/deny/timeout/error and
@@ -1931,6 +2165,7 @@ export class ToolCallSandbox {
       redactions: { ...redactions, byCategory: { ...redactions.byCategory } },
       ...(partial.stream !== undefined ? { stream: { ...partial.stream } } : {}),
       ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
+      ...(cleanRateLimit !== undefined ? { rateLimit: { ...cleanRateLimit } } : {}),
     });
     return {
       ...cleanPartial,
@@ -1955,6 +2190,7 @@ export class ToolCallSandbox {
         : {}),
       redactions: { ...redactions, byCategory: { ...redactions.byCategory } },
       ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
+      ...(cleanRateLimit !== undefined ? { rateLimit: { ...cleanRateLimit } } : {}),
     };
   }
 
@@ -2170,6 +2406,14 @@ export class ToolCallSandbox {
       sessionId !== undefined
         ? { sessionId, ...(sessionState !== undefined ? { state: sessionState } : {}) }
         : undefined;
+    // Caller-declared principal: explicit option wins, session id is
+    // the rate-limit fallback. A supplied-but-malformed principal is
+    // remembered and denied at the rate gate, never silently
+    // replaced by the fallback.
+    const principalSupplied = options.principal !== undefined;
+    const principal = principalSupplied
+      ? normalizePrincipal(options.principal)
+      : normalizePrincipal(sessionId);
 
     // Gate 1: allowlist. Unregistered names never reach a handler.
     const allowed = this.tools.has(name);
@@ -2363,6 +2607,7 @@ export class ToolCallSandbox {
                 argsHash,
                 capabilities: [...capabilities],
                 ...(sessionId !== undefined ? { sessionId } : {}),
+                ...(principal !== undefined ? { principal } : {}),
                 requestedAt: new Date(startedMs).toISOString(),
                 manifestFingerprint: (this.manifests.get(name) as ManifestState)
                   .pinnedFingerprint,
@@ -2527,6 +2772,7 @@ export class ToolCallSandbox {
           argsHash,
           capabilities: [...capabilities],
           ...(sessionId !== undefined ? { sessionId } : {}),
+          ...(principal !== undefined ? { principal } : {}),
           requestedAt: new Date(this.now()).toISOString(),
           manifestFingerprint: (this.manifests.get(name) as ManifestState)
             .pinnedFingerprint,
@@ -2605,7 +2851,118 @@ export class ToolCallSandbox {
       }
     }
 
-    // Gate 5: session budget. Checked before execution, never after:
+    // Gate 5: rate limit. Peeked here — after manifest, validation,
+    // and approval, so drift and approval denials spend no tokens —
+    // but charged only at the reservation point below, in the same
+    // synchronous step as the budget and concurrency slot. Budget
+    // and concurrency denials therefore spend no tokens either, and
+    // a rate-limited call spends no budget. The peek, the budget
+    // check, the concurrency check, and the charge are one
+    // synchronous sequence (no await between them), so concurrent
+    // calls cannot both spend the last token.
+    const toolBucket = this.toolBucket(tool);
+    const principalPolicy = this.rateLimitPolicy?.perPrincipal;
+    const rateApplies = toolBucket !== undefined || principalPolicy !== undefined;
+    let principalBucket: TokenBucket | undefined;
+    if (principalSupplied && principal === undefined) {
+      return this.finish(
+        startedAt,
+        name,
+        args,
+        {
+          ok: false,
+          decision: "deny",
+          truncated: false,
+          outputBytes: 0,
+          errorCode: "INVALID_PRINCIPAL",
+          errorMessage:
+            "principal must be a non-empty string of at most 256 characters without control characters",
+        },
+        zeroCtx,
+        capabilityCtx,
+        undefined,
+        rateApplies ? { charged: false } : undefined,
+      );
+    }
+    if (principalPolicy !== undefined && principal === undefined) {
+      return this.finish(
+        startedAt,
+        name,
+        args,
+        {
+          ok: false,
+          decision: "deny",
+          truncated: false,
+          outputBytes: 0,
+          errorCode: "PRINCIPAL_REQUIRED",
+          errorMessage: `tool "${name}" is rate limited per principal; supply a principal (or run in a session) so the call can be attributed`,
+        },
+        zeroCtx,
+        capabilityCtx,
+        undefined,
+        { charged: false },
+      );
+    }
+    if (principalPolicy !== undefined && principal !== undefined) {
+      principalBucket = this.principalBucket(principal);
+    }
+    const rateNowMs = this.now();
+    const toolPeek = toolBucket?.peek(rateNowMs);
+    const principalPeek = principalBucket?.peek(rateNowMs);
+    if (
+      (toolPeek !== undefined && !toolPeek.allowed) ||
+      (principalPeek !== undefined && !principalPeek.allowed)
+    ) {
+      // The governing dimension is the one the caller must wait
+      // longest for; ties name the tool bucket.
+      const toolRetry = toolPeek !== undefined && !toolPeek.allowed ? toolPeek.retryAfterMs : -1;
+      const principalRetry =
+        principalPeek !== undefined && !principalPeek.allowed
+          ? principalPeek.retryAfterMs
+          : -1;
+      const limitedBy: RateLimitDimension =
+        principalRetry > toolRetry ? "principal" : "tool";
+      const retryAfterMs = Math.max(toolRetry, principalRetry);
+      if (toolPeek !== undefined && !toolPeek.allowed) toolBucket?.noteRejected();
+      if (principalPeek !== undefined && !principalPeek.allowed) {
+        principalBucket?.noteRejected();
+      }
+      const stats = this.toolRateStats.get(name);
+      if (stats !== undefined) stats.rejected += 1;
+      return this.finish(
+        startedAt,
+        name,
+        args,
+        {
+          ok: false,
+          decision: "deny",
+          truncated: false,
+          outputBytes: 0,
+          errorCode: "RATE_LIMITED",
+          errorMessage:
+            limitedBy === "tool"
+              ? `tool "${name}" rate limit exceeded; retry after ${retryAfterMs}ms`
+              : `principal rate limit exceeded for tool "${name}"; retry after ${retryAfterMs}ms`,
+        },
+        zeroCtx,
+        capabilityCtx,
+        undefined,
+        {
+          ...(principal !== undefined ? { principal } : {}),
+          charged: false,
+          ...(toolPeek !== undefined
+            ? { toolTokensRemaining: toolPeek.tokensRemaining }
+            : {}),
+          ...(principalPeek !== undefined
+            ? { principalTokensRemaining: principalPeek.tokensRemaining }
+            : {}),
+          limitedBy,
+          retryAfterMs,
+        },
+      );
+    }
+
+    // Gate 6: session budget. Checked before execution, never after:
     // an over-budget call is denied by dimension and its handler does
     // not run. Calls and cost are known up front; bytes are enforced
     // against settled plus reserved bytes, with the reservation below
@@ -2625,6 +2982,19 @@ export class ToolCallSandbox {
         },
         { sessionId },
         capabilityCtx,
+        undefined,
+        rateApplies
+          ? {
+              ...(principal !== undefined ? { principal } : {}),
+              charged: false,
+              ...(toolPeek !== undefined
+                ? { toolTokensRemaining: toolPeek.tokensRemaining }
+                : {}),
+              ...(principalPeek !== undefined
+                ? { principalTokensRemaining: principalPeek.tokensRemaining }
+                : {}),
+            }
+          : undefined,
       );
     }
     const costUnits = tool.costUnits ?? 1;
@@ -2656,11 +3026,24 @@ export class ToolCallSandbox {
           },
           { sessionId, state: sessionState, exhaustedDimension: exhausted },
           capabilityCtx,
+          undefined,
+          rateApplies
+            ? {
+                ...(principal !== undefined ? { principal } : {}),
+                charged: false,
+                ...(toolPeek !== undefined
+                  ? { toolTokensRemaining: toolPeek.tokensRemaining }
+                  : {}),
+                ...(principalPeek !== undefined
+                  ? { principalTokensRemaining: principalPeek.tokensRemaining }
+                  : {}),
+              }
+            : undefined,
         );
       }
     }
 
-    // Gate 6: concurrency cap. Excess calls are denied, not queued,
+    // Gate 7: concurrency cap. Excess calls are denied, not queued,
     // so a burst cannot build up unbounded pending work.
     if (this.active >= this.maxConcurrent) {
       return this.finish(
@@ -2677,6 +3060,19 @@ export class ToolCallSandbox {
         },
         zeroCtx,
         capabilityCtx,
+        undefined,
+        rateApplies
+          ? {
+              ...(principal !== undefined ? { principal } : {}),
+              charged: false,
+              ...(toolPeek !== undefined
+                ? { toolTokensRemaining: toolPeek.tokensRemaining }
+                : {}),
+              ...(principalPeek !== undefined
+                ? { principalTokensRemaining: principalPeek.tokensRemaining }
+                : {}),
+            }
+          : undefined,
       );
     }
 
@@ -2716,6 +3112,24 @@ export class ToolCallSandbox {
         effectiveMaxOutputBytes = byteReservation;
       }
     }
+    // Charge rate-limit tokens now that every gate has admitted
+    // the call, synchronously with the budget reservation above.
+    let rateAudit: RateLimitAudit | undefined;
+    if (rateApplies) {
+      const chargeNowMs = this.now();
+      rateAudit = {
+        ...(principal !== undefined ? { principal } : {}),
+        charged: true,
+        ...(toolBucket !== undefined
+          ? { toolTokensRemaining: toolBucket.consume(chargeNowMs) }
+          : {}),
+        ...(principalBucket !== undefined
+          ? { principalTokensRemaining: principalBucket.consume(chargeNowMs) }
+          : {}),
+      };
+      const stats = this.toolRateStats.get(name);
+      if (stats !== undefined) stats.admitted += 1;
+    }
     const settleBytes = (deliveredBytes: number): void => {
       if (sessionState !== undefined && !bytesSettled) {
         bytesSettled = true;
@@ -2740,6 +3154,7 @@ export class ToolCallSandbox {
           signal: controller.signal,
           tool: name,
           ...(sessionId !== undefined ? { sessionId } : {}),
+          ...(principal !== undefined ? { principal } : {}),
         }),
       );
       // A handler that settles after a timeout must not surface as an
@@ -2787,6 +3202,8 @@ export class ToolCallSandbox {
             },
             executedCtx(0),
             capabilityCtx,
+            undefined,
+            rateAudit,
           );
         }
         if (err === TIMEOUT_MARKER) {
@@ -2804,6 +3221,8 @@ export class ToolCallSandbox {
             },
             executedCtx(0),
             capabilityCtx,
+            undefined,
+            rateAudit,
           );
         }
         const code = err instanceof ToolError ? err.code : "TOOL_ERROR";
@@ -2822,6 +3241,8 @@ export class ToolCallSandbox {
           },
           executedCtx(0),
           capabilityCtx,
+          undefined,
+          rateAudit,
         );
       } finally {
         if (timer !== undefined) clearTimeout(timer);
@@ -2846,6 +3267,7 @@ export class ToolCallSandbox {
           settleBytes,
           executedCtx,
           capabilityCtx,
+          rateAudit,
         });
       }
 
@@ -2876,11 +3298,13 @@ export class ToolCallSandbox {
             },
             executedCtx(0),
             capabilityCtx,
+            undefined,
+            rateAudit,
           );
         }
       }
 
-      // Gate 8: redact before the output cap, so byte accounting
+      // Gate 9: redact before the output cap, so byte accounting
       // and truncation operate on the text actually delivered and
       // a secret can never survive in a truncated prefix.
       let outputRedactions: RedactionSummary | undefined;
@@ -2915,6 +3339,7 @@ export class ToolCallSandbox {
         executedCtx(deliveredBytes),
         capabilityCtx,
         outputRedactions,
+        rateAudit,
       );
     } finally {
       // Safety net for unexpected throws: never leak a byte reservation.
@@ -2962,6 +3387,7 @@ export class ToolCallSandbox {
         }
       | undefined;
     capabilityCtx?: { capabilities: ToolCapability[]; approval?: ApprovalAudit } | undefined;
+    rateAudit?: RateLimitAudit | undefined;
   }): Promise<ExecutionResult> {
     const iterator = ctx.iterable[Symbol.asyncIterator]();
     const strict = this.redactionModeFor(ctx.name) === "strict";
@@ -3002,6 +3428,7 @@ export class ToolCallSandbox {
         ctx.executedCtx(deliveredBytes),
         ctx.capabilityCtx,
         redactions,
+        ctx.rateAudit,
       );
     };
     // Race one awaitable step against the deadline and caller
@@ -3279,8 +3706,9 @@ export class ToolCallSandbox {
    * for each call, with zero side effects.
    *
    * Gates previewed, in the same order `execute` applies them:
-   * allowlist, manifest pin, argument validation, capability policy, session
-   * existence, and session budget (via the shared
+   * allowlist, manifest pin, argument validation, capability policy,
+   * rate limit (simulated token buckets, cloned from real state),
+   * session existence, and session budget (via the shared
    * `budgetExhaustion` verdict). Handlers never run, the approver
    * is never consulted, no budget is charged, and no execution
    * audit entry is written; each verdict is recorded in the
@@ -3293,7 +3721,12 @@ export class ToolCallSandbox {
    * reserves its full effective output cap, so a later call that
    * would cross a limit previews as `BUDGET_EXHAUSTED` exactly as
    * it would if the earlier calls really ran and delivered their
-   * caps. Denials consume nothing.
+   * caps. Denials consume nothing. Rate-limit simulation is
+   * cumulative the same way: an `allow` or `needs-approval` call
+   * spends a simulated token from each configured dimension, so a
+   * batch that would burst past a bucket previews the excess as
+   * `RATE_LIMITED` with its `retryAfterMs`; real buckets and their
+   * counters are never touched.
    *
    * A plan is a snapshot, not a promise: session usage, policy
    * inputs, or concurrency can change before the batch really
@@ -3346,6 +3779,23 @@ export class ToolCallSandbox {
       };
     };
 
+    // Simulated rate-limit buckets, cloned from real state on first
+    // touch (or seeded full when the real bucket does not exist
+    // yet); real buckets are never charged or counted by planning.
+    const simulatedBuckets = new Map<string, TokenBucket>();
+    const simulateBucket = (
+      key: string,
+      real: TokenBucket | undefined,
+      policy: NormalizedRateLimitPolicy,
+    ): TokenBucket => {
+      let sim = simulatedBuckets.get(key);
+      if (sim === undefined) {
+        sim = real !== undefined ? real.clone() : new TokenBucket(policy, this.now());
+        simulatedBuckets.set(key, sim);
+      }
+      return sim;
+    };
+
     const entries: PlanEntry[] = calls.map((call, index) => {
       const malformed =
         call === null ||
@@ -3386,6 +3836,7 @@ export class ToolCallSandbox {
       let projectedBudget: BudgetSnapshot | undefined;
       let circuit: CircuitSnapshot | undefined;
       let manifest: ManifestAudit | undefined;
+      let rateLimit: RateLimitAudit | undefined;
 
       const tool = malformed ? undefined : this.tools.get(toolName);
       if (malformed) {
@@ -3455,9 +3906,89 @@ export class ToolCallSandbox {
             const costUnits = tool.costUnits ?? 1;
             const requestedCap =
               call.maxOutputBytes ?? tool.maxOutputBytes ?? this.defaultMaxOutputBytes;
-            if (sessionId !== undefined && !this.sessions.has(sessionId)) {
+            // Rate-limit preview, in execute's order: after
+            // capability, before session/budget. Peek the simulated
+            // buckets now; spend simulated tokens only if the call
+            // reaches an allow / needs-approval verdict below, so a
+            // budget denial previews uncharged exactly as it would
+            // execute.
+            const principalSupplied =
+              call.principal !== undefined || options.principal !== undefined;
+            const principal = principalSupplied
+              ? normalizePrincipal(call.principal ?? options.principal)
+              : normalizePrincipal(sessionId);
+            const toolPolicy = this.toolRatePolicy(tool);
+            const principalPolicy = this.rateLimitPolicy?.perPrincipal;
+            const simToolBucket =
+              toolPolicy !== undefined
+                ? simulateBucket(
+                    `tool:${toolName}`,
+                    this.toolBuckets.get(toolName),
+                    toolPolicy,
+                  )
+                : undefined;
+            const simPrincipalBucket =
+              principalPolicy !== undefined && principal !== undefined
+                ? simulateBucket(
+                    `principal:${principal}`,
+                    this.principalBuckets.get(principal),
+                    principalPolicy,
+                  )
+                : undefined;
+            const rateApplies =
+              simToolBucket !== undefined || principalPolicy !== undefined;
+            const planNowMs = this.now();
+            const toolPeek = simToolBucket?.peek(planNowMs);
+            const principalPeek = simPrincipalBucket?.peek(planNowMs);
+            const unchargedRate = (): RateLimitAudit => ({
+              ...(principal !== undefined ? { principal } : {}),
+              charged: false,
+              ...(toolPeek !== undefined
+                ? { toolTokensRemaining: toolPeek.tokensRemaining }
+                : {}),
+              ...(principalPeek !== undefined
+                ? { principalTokensRemaining: principalPeek.tokensRemaining }
+                : {}),
+            });
+            let rateDenied = false;
+            if (principalSupplied && principal === undefined) {
+              errorCode = "INVALID_PRINCIPAL";
+              reason =
+                "principal must be a non-empty string of at most 256 characters without control characters";
+              if (rateApplies) rateLimit = unchargedRate();
+              rateDenied = true;
+            } else if (principalPolicy !== undefined && principal === undefined) {
+              errorCode = "PRINCIPAL_REQUIRED";
+              reason = `tool "${toolName}" is rate limited per principal; supply a principal (or run in a session) so the call can be attributed`;
+              rateLimit = unchargedRate();
+              rateDenied = true;
+            } else if (
+              (toolPeek !== undefined && !toolPeek.allowed) ||
+              (principalPeek !== undefined && !principalPeek.allowed)
+            ) {
+              const toolRetry =
+                toolPeek !== undefined && !toolPeek.allowed ? toolPeek.retryAfterMs : -1;
+              const principalRetry =
+                principalPeek !== undefined && !principalPeek.allowed
+                  ? principalPeek.retryAfterMs
+                  : -1;
+              const limitedBy: RateLimitDimension =
+                principalRetry > toolRetry ? "principal" : "tool";
+              const retryAfterMs = Math.max(toolRetry, principalRetry);
+              errorCode = "RATE_LIMITED";
+              reason =
+                limitedBy === "tool"
+                  ? `tool "${toolName}" rate limit exceeded; retry after ${retryAfterMs}ms`
+                  : `principal rate limit exceeded for tool "${toolName}"; retry after ${retryAfterMs}ms`;
+              rateLimit = { ...unchargedRate(), limitedBy, retryAfterMs };
+              rateDenied = true;
+            }
+            if (rateDenied) {
+              // Verdict stays deny; estimated stays zero.
+            } else if (sessionId !== undefined && !this.sessions.has(sessionId)) {
               errorCode = "SESSION_NOT_FOUND";
               reason = `session "${sessionId}" is not open`;
+              if (rateApplies) rateLimit = unchargedRate();
             } else if (sessionId !== undefined) {
               const state = this.sessions.get(sessionId) as SessionState;
               const sim = simulate(sessionId, state);
@@ -3476,6 +4007,7 @@ export class ToolCallSandbox {
                 budgetDimension = exhaustion.dimension;
                 reason = exhaustion.message;
                 projectedBudget = projectedOf(sessionId, sim);
+                if (rateApplies) rateLimit = unchargedRate();
               } else {
                 const outputBytesCap =
                   state.budget.maxOutputBytes !== undefined
@@ -3493,6 +4025,21 @@ export class ToolCallSandbox {
                 reason = needsApproval
                   ? `tool "${toolName}" requires approval before execution`
                   : `tool "${toolName}" would execute`;
+                if (rateApplies) {
+                  rateLimit = {
+                    ...(principal !== undefined ? { principal } : {}),
+                    charged: true,
+                    ...(simToolBucket !== undefined
+                      ? { toolTokensRemaining: simToolBucket.consume(planNowMs) }
+                      : {}),
+                    ...(simPrincipalBucket !== undefined
+                      ? {
+                          principalTokensRemaining:
+                            simPrincipalBucket.consume(planNowMs),
+                        }
+                      : {}),
+                  };
+                }
               }
             } else {
               estimated = { calls: 1, costUnits, outputBytesCap: requestedCap };
@@ -3500,6 +4047,21 @@ export class ToolCallSandbox {
               reason = needsApproval
                 ? `tool "${toolName}" requires approval before execution`
                 : `tool "${toolName}" would execute`;
+              if (rateApplies) {
+                rateLimit = {
+                  ...(principal !== undefined ? { principal } : {}),
+                  charged: true,
+                  ...(simToolBucket !== undefined
+                    ? { toolTokensRemaining: simToolBucket.consume(planNowMs) }
+                    : {}),
+                  ...(simPrincipalBucket !== undefined
+                    ? {
+                        principalTokensRemaining:
+                          simPrincipalBucket.consume(planNowMs),
+                      }
+                    : {}),
+                };
+              }
             }
             if (needsApproval && approvalQuorum !== undefined && verdict === "needs-approval") {
               reason += `; requires ${approvalQuorum.required}-of-${approvalQuorum.eligibleApprovers.length} quorum approval within ${approvalQuorum.windowMs}ms`;
@@ -3519,6 +4081,9 @@ export class ToolCallSandbox {
         reason += "; circuit breaker is half-open, execution would be its probe call";
       }
       reason = scrub(reason);
+      if (rateLimit?.principal !== undefined) {
+        rateLimit = { ...rateLimit, principal: scrub(rateLimit.principal) };
+      }
       this.planSeq += 1;
       const auditEntry: PlanAuditEntry = {
         seq: this.planSeq,
@@ -3534,6 +4099,7 @@ export class ToolCallSandbox {
         redactions: { ...redactions, byCategory: { ...redactions.byCategory } },
         ...(circuit !== undefined ? { circuit: { ...circuit } } : {}),
         ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
+        ...(rateLimit !== undefined ? { rateLimit: { ...rateLimit } } : {}),
       };
       this.planAudit.push(auditEntry);
       while (this.planAudit.length > this.auditCapacity) this.planAudit.shift();
@@ -3557,6 +4123,7 @@ export class ToolCallSandbox {
         auditSeq: auditEntry.seq,
         ...(circuit !== undefined ? { circuit: { ...circuit } } : {}),
         ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
+        ...(rateLimit !== undefined ? { rateLimit: { ...rateLimit } } : {}),
       };
     });
 

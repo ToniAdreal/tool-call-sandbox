@@ -347,6 +347,59 @@ async function main(): Promise<void> {
       ` | attempts=${fastFail.resilience?.attempts} upstreamCalls=${upstreamCalls}`,
   );
 
+  // Rate limiting: per-tool and per-principal token buckets bound
+  // call rate. A burst past the bucket is denied with the exact
+  // retry-after; another principal keeps its own bucket. The clock
+  // is injected so the demo output is deterministic.
+  console.log("\nRate limiting (per-tool + per-principal token buckets):");
+  let demoNowMs = 1_700_000_000_000;
+  const limited = new ToolCallSandbox({
+    now: () => demoNowMs,
+    rateLimit: { perPrincipal: { capacity: 10, refillPerSecond: 1 } },
+  });
+  limited.register({
+    name: "search_api",
+    description: "Search an upstream API with a strict quota.",
+    capabilities: ["network"],
+    inputSchema: {
+      type: "object",
+      required: ["q"],
+      additionalProperties: false,
+      properties: { q: { type: "string" } },
+    },
+    rateLimit: { capacity: 2, refillPerSecond: 1 },
+    handler: (args) => `results for ${String(args["q"])}`,
+  });
+  for (const q of ["alpha", "beta", "gamma"]) {
+    const result = await limited.execute(
+      "search_api",
+      { q },
+      { principal: "agent-1" },
+    );
+    console.log(
+      `#${result.auditSeq} search_api (${q}) -> ${result.decision}` +
+        (result.ok
+          ? ` ${JSON.stringify(result.output)} | toolTokens=${result.rateLimit?.toolTokensRemaining}`
+          : ` ${result.errorCode} limitedBy=${result.rateLimit?.limitedBy}` +
+            ` retryAfterMs=${result.rateLimit?.retryAfterMs}`),
+    );
+  }
+  demoNowMs += 1_000;
+  const afterRefill = await limited.execute(
+    "search_api",
+    { q: "gamma" },
+    { principal: "agent-1" },
+  );
+  console.log(
+    `#${afterRefill.auditSeq} search_api (gamma, after 1s refill) -> ${afterRefill.decision}` +
+      ` ${JSON.stringify(afterRefill.output)}`,
+  );
+  const report = limited.rateLimitReport();
+  console.log(
+    `  report: admitted=${report.totalAdmitted} rejected=${report.totalRejected}` +
+      ` tool=${report.tools[0]?.tool} principal=${report.principals[0]?.principal}`,
+  );
+
   console.log("\nAudit trail (NDJSON):");
   console.log(sandbox.auditNdjson());
   console.log(guarded.auditNdjson());
