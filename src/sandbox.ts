@@ -20,6 +20,32 @@ import {
   type ResilienceReport,
   type ResilienceStopReason,
 } from "./resilience.js";
+import {
+  CAPABILITY_ORDER,
+  cloneManifestValue,
+  fingerprintToolManifest,
+  normalizeCapabilities,
+  toolManifestOf,
+  type ManifestAudit,
+  type ManifestDrift,
+  type ManifestField,
+  type ManifestHistoryEvent,
+  type ManifestSnapshot,
+  type ToolManifest,
+  type ToolManifestFingerprint,
+} from "./manifest.js";
+
+export type {
+  ManifestAudit,
+  ManifestDrift,
+  ManifestField,
+  ManifestHistoryEvent,
+  ManifestHistoryEventType,
+  ManifestSnapshot,
+  ManifestStatus,
+  ToolManifest,
+  ToolManifestFingerprint,
+} from "./manifest.js";
 
 export type {
   CircuitBreakerPolicy,
@@ -42,26 +68,30 @@ export type { RedactionCategory, RedactionMode, RedactionSummary } from "./redac
  *
  * Every execution passes the same gates, in order:
  *   1. allowlist  — only registered tool names may run at all
- *   2. validation — arguments must satisfy the tool's schema
- *   3. capability — declared tool capabilities (read / write / network /
+ *   2. manifest   — the tool's pinned manifest (name, description,
+ *                   input schema, capabilities) must still match the
+ *                   last presented definition; rug-pull drift blocks
+ *                   fail-closed before validation or approval
+ *   3. validation — arguments must satisfy the tool's schema
+ *   4. capability — declared tool capabilities (read / write / network /
  *                   destructive) are checked against policy; destructive
  *                   calls can require human approval before execution
- *   4. budget     — session quotas (calls / delivered bytes / cost units)
+ *   5. budget     — session quotas (calls / delivered bytes / cost units)
  *                   are checked and reserved before anything executes
- *   5. concurrency — a hard cap on simultaneous executions
- *   6. timeout    — a per-call deadline, propagated via AbortSignal
- *   7. redaction  — secrets are scrubbed from output, error
+ *   6. concurrency — a hard cap on simultaneous executions
+ *   7. timeout    — a per-call deadline, propagated via AbortSignal
+ *   8. redaction  — secrets are scrubbed from output, error
  *                   messages, and audit free text (strict by
  *                   default; a tool may explicitly opt out, and
  *                   the opt-out itself is written to the audit log)
- *   8. output cap — serialized output is truncated to a byte budget
+ *   9. output cap — serialized output is truncated to a byte budget
  *
  * Every call, allowed or not, produces an audit entry. The audit log
  * stores a SHA-256 hash of the canonicalized arguments, never the
  * argument values themselves.
  *
  * `plan()` is the dry-run counterpart: it runs the same pre-execution
- * verdicts (allowlist, validation, capability, session budget) over a
+ * verdicts (allowlist, manifest, validation, capability, session budget) over a
  * batch without executing handlers, charging budgets, or asking the
  * approver, so a human can preview a batch before approving it.
  * Plan verdicts land in a separate, clearly marked plan audit log.
@@ -89,6 +119,14 @@ export type { RedactionCategory, RedactionMode, RedactionSummary } from "./redac
  * cancellation close the iterator the same way. Consume via
  * `executeStream()` or the `onChunk` execute option; plain
  * `execute()` collects the delivered text into `output`.
+ *
+ * Registration pins each tool's manifest fingerprint (name,
+ * description, input schema, capabilities). `refreshTool()` presents
+ * an upstream re-listing: an identical manifest swaps the definition
+ * in, while drift in any field parks the presented definition and
+ * blocks execution with `TOOL_MANIFEST_DRIFT` — naming the changed
+ * fields, never echoing the new text — until `reapproveToolManifest()`
+ * re-pins it with human approval. See `manifest.ts`.
  *
  * This is a guardrail layer, not OS isolation: it does not protect
  * against malicious code running in the same process. See README.
@@ -269,6 +307,21 @@ export interface ApprovalRequest {
   capabilities: ToolCapability[];
   sessionId?: string;
   requestedAt: string;
+  /**
+   * Pinned manifest fingerprint of the tool, so the approver knows
+   * exactly which approved manifest (description, schema,
+   * capabilities) this call runs under.
+   */
+  manifestFingerprint?: string;
+  /**
+   * Present only on a manifest re-approval ask
+   * (`reapproveToolManifest`): the pinned vs presented fingerprints
+   * and which fields drifted. `argsHash` then carries the presented
+   * fingerprint and `capabilities` the presented tool's. The new
+   * description/schema text is deliberately not included; review it
+   * in your own surface before approving.
+   */
+  manifestDrift?: ManifestDrift;
   /**
    * Present on quorum asks: the callback is invoked once per
    * eligible approver (concurrently), each ask naming who it is
@@ -476,6 +529,8 @@ export interface AuditEntry {
   resilience?: ResilienceAudit;
   /** Streaming accounting, present when the handler streamed. */
   stream?: StreamAudit;
+  /** Manifest pin state, present for registered tools. */
+  manifest?: ManifestAudit;
 }
 
 export interface ExecutionResult {
@@ -517,6 +572,8 @@ export interface ExecutionResult {
    * and `outputBytes` the delivered byte count.
    */
   stream?: StreamAudit;
+  /** Manifest pin state, present for registered tools. */
+  manifest?: ManifestAudit;
 }
 
 
@@ -587,6 +644,8 @@ export interface PlanEntry {
   auditSeq: number;
   /** Breaker snapshot at plan time, when the tool has a circuit breaker. */
   circuit?: CircuitSnapshot;
+  /** Manifest pin state, present for registered tools. */
+  manifest?: ManifestAudit;
 }
 
 export interface PlanResult {
@@ -635,6 +694,8 @@ export interface PlanAuditEntry {
   redactions: RedactionSummary;
   /** Breaker snapshot at plan time, when the tool has a circuit breaker. */
   circuit?: CircuitSnapshot;
+  /** Manifest pin state, present for registered tools. */
+  manifest?: ManifestAudit;
 }
 
 export class ToolError extends Error {
@@ -801,7 +862,7 @@ function validateSessionId(sessionId: unknown): string {
   return sessionId;
 }
 
-const CAPABILITIES: readonly ToolCapability[] = ["read", "write", "network", "destructive"];
+const CAPABILITIES: readonly ToolCapability[] = CAPABILITY_ORDER;
 const CAPABILITY_ACTIONS: readonly CapabilityAction[] = ["allow", "deny", "requireApproval"];
 const ACTION_STRICTNESS: Record<CapabilityAction, number> = {
   allow: 0,
@@ -814,30 +875,6 @@ const DEFAULT_CAPABILITY_ACTIONS: Record<ToolCapability, CapabilityAction> = {
   network: "requireApproval",
   destructive: "requireApproval",
 };
-
-function normalizeCapabilities(
-  capabilities: ToolCapability[] | undefined,
-  toolName: string,
-): ToolCapability[] {
-  if (capabilities === undefined) return ["destructive"];
-  if (!Array.isArray(capabilities) || capabilities.length === 0) {
-    throw new ToolError(
-      "INVALID_TOOL",
-      `tool "${toolName}" capabilities must be a non-empty array when declared`,
-    );
-  }
-  const seen = new Set<ToolCapability>();
-  for (const capability of capabilities) {
-    if (!CAPABILITIES.includes(capability)) {
-      throw new ToolError(
-        "INVALID_TOOL",
-        `tool "${toolName}" declares unknown capability "${String(capability)}"`,
-      );
-    }
-    seen.add(capability);
-  }
-  return CAPABILITIES.filter((capability) => seen.has(capability));
-}
 
 /** Identity key for eligibility/counting: case and spacing never split one person. */
 function normalizeApproverIdentity(identity: string): string {
@@ -1031,8 +1068,38 @@ function copyApprovalAudit(approval: ApprovalAudit): ApprovalAudit {
   };
 }
 
+/** Deep copy of a manifest audit record. */
+function copyManifestAudit(manifest: ManifestAudit): ManifestAudit {
+  return {
+    ...manifest,
+    ...(manifest.changedFields !== undefined
+      ? { changedFields: [...manifest.changedFields] }
+      : {}),
+  };
+}
+
+/** Internal manifest pin state for one registered tool. */
+interface ManifestState {
+  pinned: ToolManifest;
+  pinnedFingerprint: string;
+  pinnedFields: Record<ManifestField, string>;
+  pinnedAt: string;
+  /** Parked drifted presentation; present only while drifted. */
+  pending?:
+    | {
+        tool: ToolDefinition;
+        manifest: ToolManifest;
+        fingerprint: ToolManifestFingerprint;
+        changedFields: ManifestField[];
+      }
+    | undefined;
+  history: ManifestHistoryEvent[];
+}
+
 export class ToolCallSandbox {
   private readonly tools = new Map<string, ToolDefinition>();
+  private readonly manifests = new Map<string, ManifestState>();
+  private readonly reapprovalsInFlight = new Set<string>();
   private readonly sessions = new Map<string, SessionState>();
   private readonly audit: AuditEntry[] = [];
   private readonly planAudit: PlanAuditEntry[] = [];
@@ -1095,7 +1162,20 @@ export class ToolCallSandbox {
     if (this.auditCapacity < 1) throw new ToolError("INVALID_OPTION", "auditCapacity must be >= 1");
   }
 
-  register(tool: ToolDefinition): void {
+  /**
+   * Validate a presented definition and build the stored copy plus
+   * its manifest. Shared by `register` and `refreshTool` so a
+   * re-listing is held to exactly the registration rules (cost,
+   * redaction, resilience, capabilities, fingerprintable schema).
+   * The stored copy is defensive: description, schema, and
+   * capabilities are deep-copied, so later mutation of the caller's
+   * object cannot move the active definition or the pin.
+   */
+  private prepareTool(tool: ToolDefinition): {
+    stored: ToolDefinition;
+    manifest: ToolManifest;
+    fingerprint: ToolManifestFingerprint;
+  } {
     if (!tool.name) throw new ToolError("INVALID_TOOL", "tool name must be non-empty");
     if (
       tool.costUnits !== undefined &&
@@ -1113,23 +1193,345 @@ export class ToolCallSandbox {
         `tool "${tool.name}" redaction must be "strict" or "off"`,
       );
     }
-    if (this.tools.has(tool.name)) {
+    const resilience = normalizeResilience(tool.resilience, tool.name, tool.idempotent);
+    const capabilities = normalizeCapabilities(tool.capabilities, tool.name);
+    const manifest = toolManifestOf({ ...tool, capabilities });
+    const fingerprint = fingerprintToolManifest(manifest);
+    const stored: ToolDefinition = {
+      ...tool,
+      description: manifest.description,
+      inputSchema: cloneManifestValue(manifest.inputSchema),
+      capabilities: [...capabilities],
+      ...(resilience !== undefined ? { resilience } : {}),
+    };
+    if (resilience === undefined) delete stored.resilience;
+    return { stored, manifest, fingerprint };
+  }
+
+  /**
+   * Keep breaker state coherent across a definition swap: an
+   * unchanged circuit-breaker policy keeps its failure history (the
+   * upstream did not change), while an added, removed, or retuned
+   * policy starts from a fresh breaker (or none) — carrying an open
+   * breaker across a policy change would judge the new definition
+   * by the old one's failures.
+   */
+  private syncBreaker(name: string, previous: ToolDefinition, next: ToolDefinition): void {
+    const before = (previous.resilience as NormalizedResiliencePolicy | undefined)
+      ?.circuitBreaker;
+    const after = (next.resilience as NormalizedResiliencePolicy | undefined)?.circuitBreaker;
+    if (JSON.stringify(before) === JSON.stringify(after)) return;
+    if (after === undefined) this.breakers.delete(name);
+    else this.breakers.set(name, new CircuitBreaker(name, after, this.now));
+  }
+
+  private manifestAuditOf(name: string): ManifestAudit | undefined {
+    const state = this.manifests.get(name);
+    if (state === undefined) return undefined;
+    if (state.pending === undefined) {
+      return { status: "pinned", fingerprint: state.pinnedFingerprint };
+    }
+    return {
+      status: "drifted",
+      fingerprint: state.pinnedFingerprint,
+      presentedFingerprint: state.pending.fingerprint.fingerprint,
+      changedFields: [...state.pending.changedFields],
+    };
+  }
+
+  private manifestSnapshotOf(name: string): ManifestSnapshot | undefined {
+    const state = this.manifests.get(name);
+    if (state === undefined) return undefined;
+    return {
+      name,
+      status: state.pending === undefined ? "pinned" : "drifted",
+      pinnedFingerprint: state.pinnedFingerprint,
+      ...(state.pending !== undefined
+        ? { presentedFingerprint: state.pending.fingerprint.fingerprint }
+        : {}),
+      changedFields:
+        state.pending === undefined ? [] : [...state.pending.changedFields],
+      pinnedAt: state.pinnedAt,
+      history: state.history.map((event) => ({
+        ...event,
+        ...(event.changedFields !== undefined
+          ? { changedFields: [...event.changedFields] }
+          : {}),
+      })),
+    };
+  }
+
+  /**
+   * Register a tool and pin its manifest fingerprint. The pin is
+   * the approved description/schema/capabilities; see
+   * `refreshTool` for how later upstream re-listings are judged
+   * against it.
+   */
+  register(tool: ToolDefinition): void {
+    if (tool.name && this.tools.has(tool.name)) {
       throw new ToolError("DUPLICATE_TOOL", `tool "${tool.name}" is already registered`);
     }
-    const resilience = normalizeResilience(tool.resilience, tool.name, tool.idempotent);
-    // Store a defensive copy with normalized capabilities: later
-    // mutation of the caller's array cannot reclassify the tool.
-    this.tools.set(tool.name, {
-      ...tool,
-      capabilities: normalizeCapabilities(tool.capabilities, tool.name),
-      ...(resilience !== undefined ? { resilience } : {}),
+    const { stored, manifest, fingerprint } = this.prepareTool(tool);
+    this.tools.set(tool.name, stored);
+    const at = new Date(this.now()).toISOString();
+    this.manifests.set(tool.name, {
+      pinned: manifest,
+      pinnedFingerprint: fingerprint.fingerprint,
+      pinnedFields: fingerprint.fields,
+      pinnedAt: at,
+      history: [{ type: "pin", at, fingerprint: fingerprint.fingerprint }],
     });
+    const resilience = stored.resilience as NormalizedResiliencePolicy | undefined;
     if (resilience?.circuitBreaker !== undefined) {
       this.breakers.set(
         tool.name,
         new CircuitBreaker(tool.name, resilience.circuitBreaker, this.now),
       );
     }
+  }
+
+  /**
+   * Present an upstream re-listing of an already-registered tool
+   * (e.g. an MCP `tools/list` refresh). The presented definition is
+   * validated exactly as at registration; an invalid presentation
+   * throws and changes nothing.
+   *
+   * - Identical manifest fingerprint: the new definition swaps in
+   *   (the handler and non-manifest settings may update), any
+   *   pending drift clears, and executions continue.
+   * - Drifted manifest: the active definition does NOT swap. The
+   *   presented definition is parked as pending, the tool enters
+   *   the drifted state, and executions fail closed with
+   *   `TOOL_MANIFEST_DRIFT` until `reapproveToolManifest` re-pins
+   *   or a later refresh presents the pinned manifest again.
+   *   Refreshing again while drifted replaces the pending
+   *   presentation and recomputes the changed fields against the
+   *   pin.
+   *
+   * Returns the manifest snapshot after the refresh. Throws
+   * `TOOL_NOT_FOUND` for an unregistered name: a re-listing cannot
+   * create a tool the operator never approved.
+   */
+  refreshTool(tool: ToolDefinition): ManifestSnapshot {
+    const state = tool.name ? this.manifests.get(tool.name) : undefined;
+    if (state === undefined) {
+      throw new ToolError(
+        "TOOL_NOT_FOUND",
+        `tool "${String(tool.name)}" is not registered; refresh cannot register a new tool`,
+      );
+    }
+    const { stored, manifest, fingerprint } = this.prepareTool(tool);
+    const changedFields = (
+      ["description", "inputSchema", "capabilities"] as ManifestField[]
+    ).filter((field) => fingerprint.fields[field] !== state.pinnedFields[field]);
+    const at = new Date(this.now()).toISOString();
+    if (changedFields.length === 0) {
+      const previous = this.tools.get(tool.name) as ToolDefinition;
+      const cleared = state.pending;
+      this.tools.set(tool.name, stored);
+      this.syncBreaker(tool.name, previous, stored);
+      state.pending = undefined;
+      state.history.push({
+        type: "refresh",
+        at,
+        fingerprint: state.pinnedFingerprint,
+        ...(cleared !== undefined
+          ? {
+              previousFingerprint: cleared.fingerprint.fingerprint,
+              changedFields: [...cleared.changedFields],
+            }
+          : {}),
+      });
+    } else {
+      state.pending = { tool: stored, manifest, fingerprint, changedFields };
+      state.history.push({
+        type: "drift-detected",
+        at,
+        fingerprint: fingerprint.fingerprint,
+        previousFingerprint: state.pinnedFingerprint,
+        changedFields: [...changedFields],
+      });
+    }
+    return this.manifestSnapshotOf(tool.name) as ManifestSnapshot;
+  }
+
+  /**
+   * Manifest state for a tool — pin, drift status, changed fields,
+   * and lifecycle history — or undefined for an unknown name. The
+   * snapshot is a defensive copy.
+   */
+  toolManifest(name: string): ManifestSnapshot | undefined {
+    return this.manifestSnapshotOf(name);
+  }
+
+  /**
+   * Re-approve a drifted manifest: swap the pending definition in
+   * and move the pin to its fingerprint, keeping the previous
+   * fingerprint and changed fields in history.
+   *
+   * Approval is fail-closed. With an approver configured it is
+   * consulted (the ask carries `manifestDrift`, the presented
+   * fingerprint as `argsHash`, and the presented capabilities) and
+   * denial, timeout, error, or a malformed verdict throws the
+   * matching `APPROVAL_*` code, leaves pin and active definition
+   * untouched, and records the denied attempt in history. With no
+   * approver configured, a non-empty `approvedBy` operator
+   * attestation is required instead. Calling this on a tool that
+   * is not drifted throws `MANIFEST_NOT_DRIFTED`; an unknown name
+   * throws `TOOL_NOT_FOUND`. If the pending presentation changes
+   * while approval is in flight, the verdict is discarded with
+   * `MANIFEST_DRIFT_CHANGED` rather than applied to a manifest the
+   * approver never saw.
+   */
+  async reapproveToolManifest(
+    name: string,
+    options: { approvedBy?: string } = {},
+  ): Promise<ManifestSnapshot> {
+    const state = this.manifests.get(name);
+    if (state === undefined) {
+      throw new ToolError("TOOL_NOT_FOUND", `tool "${name}" is not registered`);
+    }
+    const pending = state.pending;
+    if (pending === undefined) {
+      throw new ToolError(
+        "MANIFEST_NOT_DRIFTED",
+        `tool "${name}" manifest matches its pin; nothing to re-approve`,
+      );
+    }
+    if (this.reapprovalsInFlight.has(name)) {
+      throw new ToolError(
+        "MANIFEST_REAPPROVAL_IN_PROGRESS",
+        `a manifest re-approval for tool "${name}" is already in flight`,
+      );
+    }
+    const scrubIdentity = (identity: string): string => {
+      const trimmed = identity.trim();
+      return this.redactionModeFor(name) === "off"
+        ? trimmed
+        : redactSecrets(trimmed).text;
+    };
+    const recordDenied = (code: string, approvedBy?: string): void => {
+      state.history.push({
+        type: "reapproval-denied",
+        at: new Date(this.now()).toISOString(),
+        fingerprint: pending.fingerprint.fingerprint,
+        previousFingerprint: state.pinnedFingerprint,
+        changedFields: [...pending.changedFields],
+        ...(approvedBy !== undefined ? { approvedBy } : {}),
+        reason: code,
+      });
+    };
+
+    let approvedBy: string | undefined;
+    if (this.approver === undefined) {
+      const attestation = options.approvedBy?.trim();
+      if (attestation === undefined || attestation.length === 0) {
+        throw new ToolError(
+          "APPROVAL_UNAVAILABLE",
+          `re-approving tool "${name}" manifest requires an approver or a non-empty approvedBy attestation`,
+        );
+      }
+      approvedBy = scrubIdentity(attestation);
+    } else {
+      const approver = this.approver;
+      const request: ApprovalRequest = {
+        tool: name,
+        argsHash: pending.fingerprint.fingerprint,
+        capabilities: [...(pending.tool.capabilities ?? ["destructive"])],
+        requestedAt: new Date(this.now()).toISOString(),
+        manifestFingerprint: state.pinnedFingerprint,
+        manifestDrift: {
+          pinnedFingerprint: state.pinnedFingerprint,
+          presentedFingerprint: pending.fingerprint.fingerprint,
+          changedFields: [...pending.changedFields],
+        },
+      };
+      this.reapprovalsInFlight.add(name);
+      let decision: ApprovalDecision;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const approvalPromise = Promise.resolve().then(() => approver(request));
+        approvalPromise.catch(() => undefined);
+        decision = await Promise.race([
+          approvalPromise,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(TIMEOUT_MARKER), this.approvalTimeoutMs);
+          }),
+        ]);
+      } catch (err) {
+        if (err === TIMEOUT_MARKER) {
+          recordDenied("APPROVAL_TIMEOUT");
+          throw new ToolError(
+            "APPROVAL_TIMEOUT",
+            `manifest re-approval for tool "${name}" timed out after ${this.approvalTimeoutMs}ms; pin unchanged`,
+          );
+        }
+        recordDenied("APPROVAL_ERROR");
+        const message = err instanceof Error ? err.message : String(err);
+        throw new ToolError(
+          "APPROVAL_ERROR",
+          `approver for tool "${name}" manifest re-approval failed (${message}); pin unchanged`,
+        );
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        this.reapprovalsInFlight.delete(name);
+      }
+      const malformed =
+        typeof decision !== "boolean" &&
+        (decision === null ||
+          typeof decision !== "object" ||
+          typeof decision.approved !== "boolean" ||
+          (decision.approver !== undefined && typeof decision.approver !== "string") ||
+          (decision.reason !== undefined && typeof decision.reason !== "string"));
+      if (malformed) {
+        recordDenied("APPROVAL_ERROR");
+        throw new ToolError(
+          "APPROVAL_ERROR",
+          `approver for tool "${name}" manifest re-approval returned a malformed verdict; pin unchanged`,
+        );
+      }
+      const named =
+        typeof decision === "boolean" ? undefined : decision.approver?.trim();
+      if (named !== undefined && named.length > 0) approvedBy = scrubIdentity(named);
+      const approved = typeof decision === "boolean" ? decision : decision.approved;
+      if (!approved) {
+        recordDenied("APPROVAL_DENIED", approvedBy);
+        throw new ToolError(
+          "APPROVAL_DENIED",
+          `manifest re-approval denied for tool "${name}" (changed: ${pending.changedFields.join(", ")}); pin unchanged`,
+        );
+      }
+      // The verdict covers the presented fingerprint it was shown.
+      // If a refresh replaced or cleared the pending presentation
+      // while approval was in flight, applying it would pin a
+      // manifest nobody approved.
+      if (state.pending !== pending) {
+        recordDenied("MANIFEST_DRIFT_CHANGED", approvedBy);
+        throw new ToolError(
+          "MANIFEST_DRIFT_CHANGED",
+          `tool "${name}" manifest presentation changed during re-approval; verdict discarded, pin unchanged`,
+        );
+      }
+    }
+
+    const previous = this.tools.get(name) as ToolDefinition;
+    const previousFingerprint = state.pinnedFingerprint;
+    this.tools.set(name, pending.tool);
+    this.syncBreaker(name, previous, pending.tool);
+    state.pinned = pending.manifest;
+    state.pinnedFingerprint = pending.fingerprint.fingerprint;
+    state.pinnedFields = pending.fingerprint.fields;
+    state.pinnedAt = new Date(this.now()).toISOString();
+    state.pending = undefined;
+    state.history.push({
+      type: "reapproved",
+      at: state.pinnedAt,
+      fingerprint: state.pinnedFingerprint,
+      previousFingerprint,
+      changedFields: [...pending.changedFields],
+      ...(approvedBy !== undefined ? { approvedBy } : {}),
+    });
+    return this.manifestSnapshotOf(name) as ManifestSnapshot;
   }
 
   listTools(): Array<{
@@ -1141,16 +1543,23 @@ export class ToolCallSandbox {
     redaction: RedactionMode;
     idempotent: boolean;
     resilience?: NormalizedResiliencePolicy;
+    manifestFingerprint: string;
+    manifestStatus: "pinned" | "drifted";
   }> {
     return [...this.tools.values()].map(
       ({ name, description, inputSchema, costUnits, capabilities, redaction, idempotent, resilience }) => ({
         name,
         description,
-        inputSchema,
+        inputSchema: cloneManifestValue(inputSchema),
         costUnits: costUnits ?? 1,
         capabilities: [...(capabilities ?? ["destructive"])],
         redaction: redaction ?? this.redactionMode,
         idempotent: idempotent === true,
+        manifestFingerprint: (this.manifests.get(name) as ManifestState).pinnedFingerprint,
+        manifestStatus:
+          (this.manifests.get(name) as ManifestState).pending === undefined
+            ? ("pinned" as const)
+            : ("drifted" as const),
         ...(resilience !== undefined
           ? {
               resilience: {
@@ -1352,6 +1761,9 @@ export class ToolCallSandbox {
       redactions: { ...entry.redactions, byCategory: { ...entry.redactions.byCategory } },
       ...(entry.resilience !== undefined ? { resilience: { ...entry.resilience } } : {}),
       ...(entry.stream !== undefined ? { stream: { ...entry.stream } } : {}),
+      ...(entry.manifest !== undefined
+        ? { manifest: copyManifestAudit(entry.manifest) }
+        : {}),
     }));
   }
 
@@ -1367,6 +1779,9 @@ export class ToolCallSandbox {
       estimated: { ...entry.estimated },
       redactions: { ...entry.redactions, byCategory: { ...entry.redactions.byCategory } },
       ...(entry.circuit !== undefined ? { circuit: { ...entry.circuit } } : {}),
+      ...(entry.manifest !== undefined
+        ? { manifest: copyManifestAudit(entry.manifest) }
+        : {}),
     }));
   }
 
@@ -1411,6 +1826,7 @@ export class ToolCallSandbox {
       | "approval"
       | "redactions"
       | "resilience"
+      | "manifest"
     >,
     budgetCtx?: {
       sessionId: string;
@@ -1483,6 +1899,11 @@ export class ToolCallSandbox {
           }
         : undefined;
     const durationMs = Math.max(0, this.now() - startedAt);
+    // Manifest state is derived here, in the one place every
+    // verdict path funnels through, so allow/deny/timeout/error and
+    // the CIRCUIT_OPEN fail-fast all carry the pin state that
+    // governed the call. Unregistered names have no manifest.
+    const manifest = this.manifestAuditOf(tool);
     const entry = this.record({
       tool,
       argsHash: hashArgs(args),
@@ -1509,6 +1930,7 @@ export class ToolCallSandbox {
         : {}),
       redactions: { ...redactions, byCategory: { ...redactions.byCategory } },
       ...(partial.stream !== undefined ? { stream: { ...partial.stream } } : {}),
+      ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
     });
     return {
       ...cleanPartial,
@@ -1532,6 +1954,7 @@ export class ToolCallSandbox {
           }
         : {}),
       redactions: { ...redactions, byCategory: { ...redactions.byCategory } },
+      ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
     };
   }
 
@@ -1587,6 +2010,12 @@ export class ToolCallSandbox {
     const tool = this.tools.get(name);
     const resilience = tool?.resilience as NormalizedResiliencePolicy | undefined;
     if (tool === undefined || resilience === undefined) {
+      return this.executeOnce(name, args, options);
+    }
+    // Manifest drift is judged before validation, retry, and the
+    // breaker: a drifted tool denies in executeOnce without
+    // consuming a probe, touching breaker state, or being retried.
+    if (this.manifests.get(name)?.pending !== undefined) {
       return this.executeOnce(name, args, options);
     }
     if (validate(args, tool.inputSchema).length > 0) {
@@ -1762,7 +2191,38 @@ export class ToolCallSandbox {
     }
     const tool = this.tools.get(name) as ToolDefinition;
 
-    // Gate 2: argument validation against the tool's schema.
+    // Gate 2: manifest pin. A drifted presentation blocks before
+    // validation, cancellation, approval, and budget: the presented
+    // schema is not the approved one, so validating against either
+    // schema — or asking an approver to bless the call — would
+    // already concede the unapproved manifest. The denial names
+    // the changed fields and never echoes the new description or
+    // schema text, which is exactly the poisoned surface.
+    const manifestState = this.manifests.get(name);
+    if (manifestState?.pending !== undefined) {
+      return this.finish(
+        startedAt,
+        name,
+        args,
+        {
+          ok: false,
+          decision: "deny",
+          truncated: false,
+          outputBytes: 0,
+          errorCode: "TOOL_MANIFEST_DRIFT",
+          errorMessage:
+            `tool "${name}" manifest drift detected ` +
+            `(changed: ${manifestState.pending.changedFields.join(", ")}); ` +
+            `execution blocked until the new manifest is re-approved`,
+        },
+        zeroCtx,
+        this.capabilityGateEnabled
+          ? { capabilities: tool.capabilities ?? ["destructive"] }
+          : undefined,
+      );
+    }
+
+    // Gate 3: argument validation against the tool's schema.
     const issues = validate(args, tool.inputSchema);
     if (issues.length > 0) {
       return this.finish(
@@ -1802,7 +2262,7 @@ export class ToolCallSandbox {
       );
     }
 
-    // Gate 3: capability policy and human approval. Runs after
+    // Gate 4: capability policy and human approval. Runs after
     // validation (the approver only sees well-formed calls) and
     // before budget reservation and the concurrency slot, so a
     // denied or unapproved call charges nothing and holds no slot
@@ -1904,6 +2364,8 @@ export class ToolCallSandbox {
                 capabilities: [...capabilities],
                 ...(sessionId !== undefined ? { sessionId } : {}),
                 requestedAt: new Date(startedMs).toISOString(),
+                manifestFingerprint: (this.manifests.get(name) as ManifestState)
+                  .pinnedFingerprint,
                 quorum: {
                   required: quorum.required,
                   eligibleApprovers: [...quorum.approvers],
@@ -2066,6 +2528,8 @@ export class ToolCallSandbox {
           capabilities: [...capabilities],
           ...(sessionId !== undefined ? { sessionId } : {}),
           requestedAt: new Date(this.now()).toISOString(),
+          manifestFingerprint: (this.manifests.get(name) as ManifestState)
+            .pinnedFingerprint,
         };
         const approver = this.approver;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -2141,7 +2605,7 @@ export class ToolCallSandbox {
       }
     }
 
-    // Gate 4: session budget. Checked before execution, never after:
+    // Gate 5: session budget. Checked before execution, never after:
     // an over-budget call is denied by dimension and its handler does
     // not run. Calls and cost are known up front; bytes are enforced
     // against settled plus reserved bytes, with the reservation below
@@ -2196,7 +2660,7 @@ export class ToolCallSandbox {
       }
     }
 
-    // Gate 5: concurrency cap. Excess calls are denied, not queued,
+    // Gate 6: concurrency cap. Excess calls are denied, not queued,
     // so a burst cannot build up unbounded pending work.
     if (this.active >= this.maxConcurrent) {
       return this.finish(
@@ -2416,7 +2880,7 @@ export class ToolCallSandbox {
         }
       }
 
-      // Gate 7: redact before the output cap, so byte accounting
+      // Gate 8: redact before the output cap, so byte accounting
       // and truncation operate on the text actually delivered and
       // a secret can never survive in a truncated prefix.
       let outputRedactions: RedactionSummary | undefined;
@@ -2815,7 +3279,7 @@ export class ToolCallSandbox {
    * for each call, with zero side effects.
    *
    * Gates previewed, in the same order `execute` applies them:
-   * allowlist, argument validation, capability policy, session
+   * allowlist, manifest pin, argument validation, capability policy, session
    * existence, and session budget (via the shared
    * `budgetExhaustion` verdict). Handlers never run, the approver
    * is never consulted, no budget is charged, and no execution
@@ -2921,6 +3385,7 @@ export class ToolCallSandbox {
       let estimated: EstimatedBudget = zero;
       let projectedBudget: BudgetSnapshot | undefined;
       let circuit: CircuitSnapshot | undefined;
+      let manifest: ManifestAudit | undefined;
 
       const tool = malformed ? undefined : this.tools.get(toolName);
       if (malformed) {
@@ -2929,7 +3394,21 @@ export class ToolCallSandbox {
       } else if (tool === undefined) {
         errorCode = "TOOL_NOT_ALLOWED";
         reason = `tool "${toolName}" is not registered`;
+      } else if (this.manifests.get(toolName)?.pending !== undefined) {
+        // Drift is judged before validation, exactly as in
+        // execute: the presented schema is not the approved one.
+        // Estimated zero, approver not consulted.
+        manifest = this.manifestAuditOf(toolName);
+        capabilities = this.capabilityGateEnabled
+          ? [...(tool.capabilities ?? ["destructive"])]
+          : undefined;
+        errorCode = "TOOL_MANIFEST_DRIFT";
+        reason =
+          `tool "${toolName}" manifest drift detected ` +
+          `(changed: ${(manifest?.changedFields ?? []).join(", ")}); ` +
+          `execution blocked until the new manifest is re-approved`;
       } else {
+        manifest = this.manifestAuditOf(toolName);
         const issues = validate(args, tool.inputSchema);
         if (issues.length > 0) {
           errorCode = "INVALID_ARGUMENTS";
@@ -3054,6 +3533,7 @@ export class ToolCallSandbox {
         estimated: { ...estimated },
         redactions: { ...redactions, byCategory: { ...redactions.byCategory } },
         ...(circuit !== undefined ? { circuit: { ...circuit } } : {}),
+        ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
       };
       this.planAudit.push(auditEntry);
       while (this.planAudit.length > this.auditCapacity) this.planAudit.shift();
@@ -3076,6 +3556,7 @@ export class ToolCallSandbox {
         ...(projectedBudget !== undefined ? { projectedBudget } : {}),
         auditSeq: auditEntry.seq,
         ...(circuit !== undefined ? { circuit: { ...circuit } } : {}),
+        ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
       };
     });
 

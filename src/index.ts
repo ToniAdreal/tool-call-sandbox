@@ -40,6 +40,21 @@ export {
   type ToolHandler,
 } from "./sandbox.js";
 export {
+  canonicalManifestJson,
+  diffToolManifests,
+  fingerprintToolManifest,
+  toolManifestOf,
+  type ManifestAudit,
+  type ManifestDrift,
+  type ManifestField,
+  type ManifestHistoryEvent,
+  type ManifestHistoryEventType,
+  type ManifestSnapshot,
+  type ManifestStatus,
+  type ToolManifest,
+  type ToolManifestFingerprint,
+} from "./manifest.js";
+export {
   CircuitBreaker,
   backoffDelayMs,
   isRetryable,
