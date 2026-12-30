@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ToolCallSandbox, type ToolDefinition } from "./sandbox.js";
 import { createCalculatorTool, createReadFileTool } from "./tools.js";
+import { CassetteRecorder, CassetteReplayer, serializeCassette } from "./cassette.js";
 
 /**
  * Demo: one allowed call, then the denials an injected prompt would hit.
@@ -435,6 +436,27 @@ async function main(): Promise<void> {
     `  spend report: entries=${spend.entries} total=${spend.totalMicroUnits} micro-units` +
       ` tool=${spend.byTool[0]?.tool}:${spend.byTool[0]?.amountMicroUnits}` +
       ` principal=${spend.byPrincipal[0]?.principal}:${spend.byPrincipal[0]?.amountMicroUnits}`,
+  );
+
+  console.log("\nRecord-replay cassette (deterministic eval fixture):");
+  const evalSandbox = new ToolCallSandbox();
+  evalSandbox.register(createCalculatorTool());
+  const recorder = new CassetteRecorder(evalSandbox);
+  await recorder.execute("calculator", { expression: "6*7" });
+  await recorder.execute("calculator", { expression: "1+1" });
+  const cassetteJson = serializeCassette(recorder.cassette());
+  const replayer = new CassetteReplayer(cassetteJson);
+  const replayed = await replayer.execute("calculator", { expression: "6*7" });
+  console.log(
+    `#${replayed.auditSeq} calculator (replayed) -> ${replayed.decision} ${JSON.stringify(replayed.output)}`,
+  );
+  const drifted = await replayer.execute("calculator", { expression: "6*8" });
+  console.log(
+    `drifted call -> ${drifted.decision} ${drifted.errorCode}: ${drifted.errorMessage}`,
+  );
+  const diff = replayer.diffReport();
+  console.log(
+    `  diff: matched=${diff.matched}/${diff.recorded} misses=${diff.misses.length} unconsumed=${diff.unconsumed.length} clean=${diff.clean}`,
   );
 
   console.log("\nAudit trail (NDJSON):");

@@ -144,3 +144,18 @@ export {
   type ToolPrice,
   type ToolSpendReport,
 } from "./cost.js";
+export {
+  CassetteRecorder,
+  CassetteReplayer,
+  fingerprintCall,
+  parseCassette,
+  redactForCassette,
+  serializeCassette,
+  type Cassette,
+  type CassetteDiffReport,
+  type CassetteEntry,
+  type CassetteMatchMode,
+  type CassetteMiss,
+  type CassetteResultSnapshot,
+  type ToolExecutor,
+} from "./cassette.js";
