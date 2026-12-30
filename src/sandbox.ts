@@ -46,6 +46,22 @@ import {
   type RateLimitReport,
   type SandboxRateLimitPolicy,
 } from "./ratelimit.js";
+import {
+  CostAccountant,
+  normalizeCostBudget,
+  normalizeToolPrice,
+  settledChargeMicroUnits,
+  worstCaseChargeMicroUnits,
+  type CostAudit,
+  type CostBudgetPolicy,
+  type CostLedgerEntry,
+  type CostReservation,
+  type NormalizedCostBudgetPolicy,
+  type NormalizedToolPrice,
+  type PriceBasis,
+  type SpendReport,
+  type ToolPrice,
+} from "./cost.js";
 
 export type {
   ManifestAudit,
@@ -74,6 +90,21 @@ export type {
 } from "./resilience.js";
 
 export type { RedactionCategory, RedactionMode, RedactionSummary } from "./redact.js";
+
+export type {
+  CostAudit,
+  CostBudgetPolicy,
+  CostBudgetWindow,
+  CostLedgerEntry,
+  NormalizedCostBudgetPolicy,
+  NormalizedToolPrice,
+  PriceBasis,
+  PrincipalCostBudget,
+  PrincipalSpendReport,
+  SpendReport,
+  ToolPrice,
+  ToolSpendReport,
+} from "./cost.js";
 
 export type {
   NormalizedRateLimitPolicy,
@@ -107,13 +138,16 @@ export type {
  *                   rate-limited call spends no session budget
  *   6. budget     — session quotas (calls / delivered bytes / cost units)
  *                   are checked and reserved before anything executes
- *   7. concurrency — a hard cap on simultaneous executions
- *   8. timeout    — a per-call deadline, propagated via AbortSignal
- *   9. redaction  — secrets are scrubbed from output, error
+ *   7. cost       — a priced tool's worst-case money charge is checked
+ *                   against the principal's per-day / per-session cost
+ *                   budget; admitted charges land in the spend ledger
+ *   8. concurrency — a hard cap on simultaneous executions
+ *   9. timeout    — a per-call deadline, propagated via AbortSignal
+ *  10. redaction  — secrets are scrubbed from output, error
  *                   messages, and audit free text (strict by
  *                   default; a tool may explicitly opt out, and
  *                   the opt-out itself is written to the audit log)
- *  10. output cap — serialized output is truncated to a byte budget
+ *  11. output cap — serialized output is truncated to a byte budget
  *
  * Every call, allowed or not, produces an audit entry. The audit log
  * stores a SHA-256 hash of the canonicalized arguments, never the
@@ -148,6 +182,16 @@ export type {
  * cancellation close the iterator the same way. Consume via
  * `executeStream()` or the `onChunk` execute option; plain
  * `execute()` collects the delivered text into `output`.
+ *
+ * Cost accounting is opt-in per tool: a tool may declare a unit
+ * `price` (per call or per delivered byte, integer micro-units),
+ * and every admitted execution appends a spend-ledger entry
+ * naming the audit entry that incurred it; gate denials charge
+ * nothing. An optional per-principal `costBudget` caps money
+ * spend per UTC day and/or per session, denying with
+ * `COST_BUDGET_EXHAUSTED` before any token or budget is spent.
+ * Prices are operator-declared estimates, not provider invoices.
+ * See `cost.ts`.
  *
  * Rate limiting is opt-in per dimension: a tool may declare its
  * own token bucket (`rateLimit`), the sandbox may set a per-tool
@@ -449,6 +493,16 @@ export interface ToolDefinition {
    * retuning it via `refreshTool` resets the bucket.
    */
   rateLimit?: import("./ratelimit.js").RateLimitPolicy | false;
+  /**
+   * Declared unit price in integer micro-units: a fixed
+   * `perCallMicroUnits` or `perByteMicroUnits` per delivered
+   * byte. Admitted executions are charged to the spend ledger
+   * (see `costLedger()` / `spendReport()`); gate denials charge
+   * nothing. Normalized at registration; `listTools()` reports
+   * the result. Not part of the manifest pin: retuning it via
+   * `refreshTool` reprices future calls, never past entries.
+   */
+  price?: ToolPrice;
   handler: ToolHandler;
 }
 
@@ -536,6 +590,15 @@ export interface SandboxOptions {
    * all tools. Omit for no rate limiting, as before.
    */
   rateLimit?: SandboxRateLimitPolicy;
+  /**
+   * Per-principal money ceilings for priced tools: maximum
+   * micro-units per UTC day and/or per session. A priced call
+   * whose worst-case charge would cross a ceiling denies with
+   * `COST_BUDGET_EXHAUSTED`; with no principal identity a priced
+   * call fails closed with `PRINCIPAL_REQUIRED`. Omit for ledger
+   * accounting without ceilings.
+   */
+  costBudget?: CostBudgetPolicy;
 }
 
 export interface ExecuteOptions {
@@ -598,6 +661,8 @@ export interface AuditEntry {
   manifest?: ManifestAudit;
   /** Rate-limit accounting, present when a policy applies to the call. */
   rateLimit?: RateLimitAudit;
+  /** Cost accounting, present when the tool declares a price. */
+  cost?: CostAudit;
 }
 
 export interface ExecutionResult {
@@ -647,6 +712,14 @@ export interface ExecutionResult {
    * dimension (`limitedBy`) and the exact `retryAfterMs`.
    */
   rateLimit?: RateLimitAudit;
+  /**
+   * Cost accounting, present when the tool declares a price.
+   * `charged` with the settled `amountMicroUnits` on admitted
+   * executions; on a `COST_BUDGET_EXHAUSTED` denial it names the
+   * governing window (`exhaustedWindow`) and the principal's
+   * spend against the limit.
+   */
+  cost?: CostAudit;
 }
 
 
@@ -730,6 +803,14 @@ export interface PlanEntry {
    * `retryAfterMs`. Real buckets are never touched by planning.
    */
   rateLimit?: RateLimitAudit;
+  /**
+   * Simulated cost accounting, present when the tool declares a
+   * price. `amountMicroUnits` is the worst-case charge (per-byte
+   * prices at the full output cap); a `COST_BUDGET_EXHAUSTED`
+   * denial names the governing window. The real ledger is never
+   * touched by planning.
+   */
+  cost?: CostAudit;
 }
 
 export interface PlanResult {
@@ -782,6 +863,8 @@ export interface PlanAuditEntry {
   manifest?: ManifestAudit;
   /** Simulated rate-limit accounting, present when a policy applies. */
   rateLimit?: RateLimitAudit;
+  /** Simulated cost accounting, present when the tool declares a price. */
+  cost?: CostAudit;
 }
 
 export class ToolError extends Error {
@@ -1182,6 +1265,27 @@ interface ManifestState {
   history: ManifestHistoryEvent[];
 }
 
+/**
+ * Cost context threaded into `finish`: the audit record to
+ * attach, the worst-case reservation to release, and — for
+ * admitted executions of priced tools — the ledger charge to
+ * settle against the audit entry `finish` writes. Denials carry
+ * the audit record only: no reservation, no ledger entry.
+ */
+interface CostFinishCtx {
+  audit: CostAudit;
+  sessionId?: string;
+  reservation?: CostReservation;
+  ledger?: {
+    principal?: string;
+    sessionId?: string;
+    priceBasis: PriceBasis;
+    unitMicroUnits: number;
+    deliveredBytes?: number;
+    amountMicroUnits: number;
+  };
+}
+
 export class ToolCallSandbox {
   private readonly tools = new Map<string, ToolDefinition>();
   private readonly manifests = new Map<string, ManifestState>();
@@ -1208,6 +1312,8 @@ export class ToolCallSandbox {
   private readonly toolBuckets = new Map<string, TokenBucket>();
   private readonly principalBuckets = new Map<string, TokenBucket>();
   private readonly toolRateStats = new Map<string, { admitted: number; rejected: number }>();
+  private readonly costBudgetPolicy: NormalizedCostBudgetPolicy | undefined;
+  private readonly accountant = new CostAccountant();
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly randomFn: () => number;
 
@@ -1246,6 +1352,7 @@ export class ToolCallSandbox {
       throw new ToolError("INVALID_OPTION", "random must be a function");
     }
     this.rateLimitPolicy = normalizeSandboxRateLimit(options.rateLimit);
+    this.costBudgetPolicy = normalizeCostBudget(options.costBudget);
     this.sleepFn =
       options.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     this.randomFn = options.random ?? Math.random;
@@ -1286,6 +1393,7 @@ export class ToolCallSandbox {
     }
     const resilience = normalizeResilience(tool.resilience, tool.name, tool.idempotent);
     const rateLimit = normalizeToolRateLimit(tool.rateLimit, tool.name);
+    const price = normalizeToolPrice(tool.price, tool.name);
     const capabilities = normalizeCapabilities(tool.capabilities, tool.name);
     const manifest = toolManifestOf({ ...tool, capabilities });
     const fingerprint = fingerprintToolManifest(manifest);
@@ -1296,9 +1404,11 @@ export class ToolCallSandbox {
       capabilities: [...capabilities],
       ...(resilience !== undefined ? { resilience } : {}),
       ...(rateLimit !== undefined ? { rateLimit } : {}),
+      ...(price !== undefined ? { price: price as unknown as ToolPrice } : {}),
     };
     if (resilience === undefined) delete stored.resilience;
     if (rateLimit === undefined) delete stored.rateLimit;
+    if (price === undefined) delete stored.price;
     return { stored, manifest, fingerprint };
   }
 
@@ -1694,6 +1804,8 @@ export class ToolCallSandbox {
     resilience?: NormalizedResiliencePolicy;
     /** Effective per-tool rate-limit policy, or null when unlimited. */
     rateLimit: NormalizedRateLimitPolicy | null;
+    /** Declared unit price, or null when the tool is unpriced. */
+    price: NormalizedToolPrice | null;
     manifestFingerprint: string;
     manifestStatus: "pinned" | "drifted";
   }> {
@@ -1734,6 +1846,10 @@ export class ToolCallSandbox {
         rateLimit: (() => {
           const policy = this.toolRatePolicy(tool);
           return policy === undefined ? null : { ...policy };
+        })(),
+        price: (() => {
+          const price = tool.price as NormalizedToolPrice | undefined;
+          return price === undefined ? null : { ...price };
         })(),
       };
     });
@@ -1802,6 +1918,37 @@ export class ToolCallSandbox {
       stats.admitted = 0;
       stats.rejected = 0;
     }
+  }
+
+  /**
+   * Every settled charge for priced tools, oldest first. Each
+   * entry names the audit sequence that incurred it, so the
+   * ledger reconciles against `auditLog()` entry by entry.
+   * Principal identities are reported as declared — the
+   * operator's own surface, unlike the audit log, where the
+   * identity is secret-scrubbed.
+   */
+  costLedger(): CostLedgerEntry[] {
+    return this.accountant.entries();
+  }
+
+  /**
+   * Spend aggregated by tool and by principal over an optional
+   * `[fromMs, toMs)` window, summed from the ledger itself:
+   * the total always equals both breakdown sums and an
+   * independent recompute over `costLedger()`.
+   */
+  spendReport(range: { fromMs?: number; toMs?: number } = {}): SpendReport {
+    return this.accountant.report(range);
+  }
+
+  /**
+   * Forget every ledger entry and in-flight reservation,
+   * resetting cost-budget windows. Historical audit entries
+   * are not rewritten.
+   */
+  resetCostLedger(): void {
+    this.accountant.reset();
   }
 
   /** Breaker snapshot for a tool, or undefined when it has no breaker. */
@@ -1986,6 +2133,7 @@ export class ToolCallSandbox {
         ? { manifest: copyManifestAudit(entry.manifest) }
         : {}),
       ...(entry.rateLimit !== undefined ? { rateLimit: { ...entry.rateLimit } } : {}),
+      ...(entry.cost !== undefined ? { cost: { ...entry.cost } } : {}),
     }));
   }
 
@@ -2005,6 +2153,7 @@ export class ToolCallSandbox {
         ? { manifest: copyManifestAudit(entry.manifest) }
         : {}),
       ...(entry.rateLimit !== undefined ? { rateLimit: { ...entry.rateLimit } } : {}),
+      ...(entry.cost !== undefined ? { cost: { ...entry.cost } } : {}),
     }));
   }
 
@@ -2051,6 +2200,7 @@ export class ToolCallSandbox {
       | "resilience"
       | "manifest"
       | "rateLimit"
+      | "cost"
     >,
     budgetCtx?: {
       sessionId: string;
@@ -2061,6 +2211,7 @@ export class ToolCallSandbox {
     capabilityCtx?: { capabilities: ToolCapability[]; approval?: ApprovalAudit },
     outputRedactions?: RedactionSummary,
     rateAudit?: RateLimitAudit,
+    costCtx?: CostFinishCtx,
   ): ExecutionResult {
     // Redaction, final pass: output was scrubbed before truncation
     // (its counts arrive as outputRedactions); here the remaining
@@ -2132,6 +2283,21 @@ export class ToolCallSandbox {
               : {}),
           }
         : undefined;
+    // Cost settlement: release the worst-case reservation before
+    // any spend figure is read, so the settled ledger charge
+    // (appended below, against this entry's sequence) replaces
+    // it exactly once. The principal identity is scrubbed here
+    // like the rate-limit one; the ledger keeps it as declared.
+    let cleanCost: CostAudit | undefined;
+    if (costCtx !== undefined) {
+      this.accountant.release(costCtx.reservation);
+      cleanCost = {
+        ...costCtx.audit,
+        ...(costCtx.audit.principal !== undefined
+          ? { principal: scrub(costCtx.audit.principal) }
+          : {}),
+      };
+    }
     const durationMs = Math.max(0, this.now() - startedAt);
     // Manifest state is derived here, in the one place every
     // verdict path funnels through, so allow/deny/timeout/error and
@@ -2166,7 +2332,55 @@ export class ToolCallSandbox {
       ...(partial.stream !== undefined ? { stream: { ...partial.stream } } : {}),
       ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
       ...(cleanRateLimit !== undefined ? { rateLimit: { ...cleanRateLimit } } : {}),
+      ...(cleanCost !== undefined ? { cost: { ...cleanCost } } : {}),
     });
+    if (costCtx !== undefined && cleanCost !== undefined) {
+      if (costCtx.ledger !== undefined) {
+        this.accountant.append({
+          timestamp: entry.timestamp,
+          tool,
+          ...(costCtx.ledger.principal !== undefined
+            ? { principal: costCtx.ledger.principal }
+            : {}),
+          ...(costCtx.ledger.sessionId !== undefined
+            ? { sessionId: costCtx.ledger.sessionId }
+            : {}),
+          auditSeq: entry.seq,
+          decision: partial.decision,
+          priceBasis: costCtx.ledger.priceBasis,
+          unitMicroUnits: costCtx.ledger.unitMicroUnits,
+          ...(costCtx.ledger.deliveredBytes !== undefined
+            ? { deliveredBytes: costCtx.ledger.deliveredBytes }
+            : {}),
+          amountMicroUnits: costCtx.ledger.amountMicroUnits,
+        });
+      }
+      // Spend figures are read after settlement, from the same
+      // ledger-plus-reservations totals the cost gate enforced,
+      // so the record always agrees with enforcement.
+      const costPolicy = this.costBudgetPolicy?.perPrincipal;
+      const principal = costCtx.audit.principal;
+      if (costPolicy !== undefined && principal !== undefined) {
+        if (costPolicy.maxMicroUnitsPerDay !== undefined) {
+          cleanCost.daySpentMicroUnits = this.accountant.daySpend(
+            principal,
+            this.now(),
+          );
+          cleanCost.dayLimitMicroUnits = costPolicy.maxMicroUnitsPerDay;
+        }
+        if (
+          costPolicy.maxMicroUnitsPerSession !== undefined &&
+          costCtx.sessionId !== undefined
+        ) {
+          cleanCost.sessionSpentMicroUnits = this.accountant.sessionSpend(
+            principal,
+            costCtx.sessionId,
+          );
+          cleanCost.sessionLimitMicroUnits = costPolicy.maxMicroUnitsPerSession;
+        }
+        entry.cost = { ...cleanCost };
+      }
+    }
     return {
       ...cleanPartial,
       ...(partial.stream !== undefined ? { stream: { ...partial.stream } } : {}),
@@ -2191,6 +2405,7 @@ export class ToolCallSandbox {
       redactions: { ...redactions, byCategory: { ...redactions.byCategory } },
       ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
       ...(cleanRateLimit !== undefined ? { rateLimit: { ...cleanRateLimit } } : {}),
+      ...(cleanCost !== undefined ? { cost: { ...cleanCost } } : {}),
     };
   }
 
@@ -3043,7 +3258,138 @@ export class ToolCallSandbox {
       }
     }
 
-    // Gate 7: concurrency cap. Excess calls are denied, not queued,
+    // Gate 7: cost budget. A priced tool's worst-case money
+    // charge (per-byte prices at the full effective output cap,
+    // tightened to the session's remaining byte allowance) is
+    // checked against the principal's per-day, then per-session,
+    // ceiling — after the volume budget, so a call both budgets
+    // would deny names BUDGET_EXHAUSTED, and before the
+    // concurrency slot, so a cost denial holds no slot, spends
+    // no rate tokens, and charges no session budget. The amount
+    // is reserved at the admission point below and settled to
+    // the actual charge when the call finishes.
+    const timeoutMs = options.timeoutMs ?? tool.timeoutMs ?? this.defaultTimeoutMs;
+    const maxOutputBytes = options.maxOutputBytes ?? tool.maxOutputBytes ?? this.defaultMaxOutputBytes;
+    const price = tool.price as NormalizedToolPrice | undefined;
+    const costPolicy = this.costBudgetPolicy?.perPrincipal;
+    let estimateCapBytes = maxOutputBytes;
+    if (sessionState?.budget.maxOutputBytes !== undefined) {
+      estimateCapBytes = Math.min(
+        maxOutputBytes,
+        Math.max(
+          0,
+          sessionState.budget.maxOutputBytes -
+            sessionState.usedOutputBytes -
+            sessionState.reservedOutputBytes,
+        ),
+      );
+    }
+    const costEstimate =
+      price === undefined ? 0 : worstCaseChargeMicroUnits(price, estimateCapBytes);
+    const unchargedRateAudit = (): RateLimitAudit | undefined =>
+      rateApplies
+        ? {
+            ...(principal !== undefined ? { principal } : {}),
+            charged: false,
+            ...(toolPeek !== undefined
+              ? { toolTokensRemaining: toolPeek.tokensRemaining }
+              : {}),
+            ...(principalPeek !== undefined
+              ? { principalTokensRemaining: principalPeek.tokensRemaining }
+              : {}),
+          }
+        : undefined;
+    const deniedCostCtx = (
+      exhaustedWindow?: "day" | "session",
+    ): CostFinishCtx | undefined =>
+      price === undefined
+        ? undefined
+        : {
+            audit: {
+              ...(principal !== undefined ? { principal } : {}),
+              charged: false,
+              amountMicroUnits: 0,
+              priceBasis: price.basis,
+              unitMicroUnits: price.microUnits,
+              ...(exhaustedWindow !== undefined ? { exhaustedWindow } : {}),
+            },
+            ...(sessionId !== undefined ? { sessionId } : {}),
+          };
+    if (
+      price !== undefined &&
+      price.microUnits > 0 &&
+      costPolicy !== undefined &&
+      principal === undefined
+    ) {
+      return this.finish(
+        startedAt,
+        name,
+        args,
+        {
+          ok: false,
+          decision: "deny",
+          truncated: false,
+          outputBytes: 0,
+          errorCode: "PRINCIPAL_REQUIRED",
+          errorMessage: `tool "${name}" is priced and cost budgeted per principal; supply a principal (or run in a session) so the charge can be attributed`,
+        },
+        zeroCtx,
+        capabilityCtx,
+        undefined,
+        unchargedRateAudit(),
+        deniedCostCtx(),
+      );
+    }
+    if (
+      price !== undefined &&
+      costPolicy !== undefined &&
+      principal !== undefined &&
+      costEstimate > 0
+    ) {
+      const dayLimit = costPolicy.maxMicroUnitsPerDay;
+      const daySpent =
+        dayLimit !== undefined
+          ? this.accountant.daySpend(principal, this.now())
+          : undefined;
+      const sessionLimit = costPolicy.maxMicroUnitsPerSession;
+      const sessionSpent =
+        sessionLimit !== undefined && sessionId !== undefined
+          ? this.accountant.sessionSpend(principal, sessionId)
+          : undefined;
+      const exhaustedWindow =
+        dayLimit !== undefined && (daySpent as number) + costEstimate > dayLimit
+          ? ("day" as const)
+          : sessionLimit !== undefined &&
+              sessionSpent !== undefined &&
+              sessionSpent + costEstimate > sessionLimit
+            ? ("session" as const)
+            : undefined;
+      if (exhaustedWindow !== undefined) {
+        return this.finish(
+          startedAt,
+          name,
+          args,
+          {
+            ok: false,
+            decision: "deny",
+            truncated: false,
+            outputBytes: 0,
+            errorCode: "COST_BUDGET_EXHAUSTED",
+            errorMessage:
+              exhaustedWindow === "day"
+                ? `principal cost budget exhausted for tool "${name}": ${daySpent} + ${costEstimate} micro-units would exceed the daily limit of ${dayLimit}`
+                : `principal cost budget exhausted for tool "${name}": ${sessionSpent} + ${costEstimate} micro-units would exceed the session limit of ${sessionLimit}`,
+          },
+          zeroCtx,
+          capabilityCtx,
+          undefined,
+          unchargedRateAudit(),
+          deniedCostCtx(exhaustedWindow),
+        );
+      }
+    }
+
+    // Gate 8: concurrency cap. Excess calls are denied, not queued,
     // so a burst cannot build up unbounded pending work.
     if (this.active >= this.maxConcurrent) {
       return this.finish(
@@ -3061,23 +3407,11 @@ export class ToolCallSandbox {
         zeroCtx,
         capabilityCtx,
         undefined,
-        rateApplies
-          ? {
-              ...(principal !== undefined ? { principal } : {}),
-              charged: false,
-              ...(toolPeek !== undefined
-                ? { toolTokensRemaining: toolPeek.tokensRemaining }
-                : {}),
-              ...(principalPeek !== undefined
-                ? { principalTokensRemaining: principalPeek.tokensRemaining }
-                : {}),
-            }
-          : undefined,
+        unchargedRateAudit(),
+        deniedCostCtx(),
       );
     }
 
-    const timeoutMs = options.timeoutMs ?? tool.timeoutMs ?? this.defaultTimeoutMs;
-    const maxOutputBytes = options.maxOutputBytes ?? tool.maxOutputBytes ?? this.defaultMaxOutputBytes;
     const controller = new AbortController();
     // Caller cancellation forwards into the handler's signal; the
     // flag distinguishes it from the sandbox's own timeout abort.
@@ -3130,6 +3464,54 @@ export class ToolCallSandbox {
       const stats = this.toolRateStats.get(name);
       if (stats !== undefined) stats.admitted += 1;
     }
+    // Reserve the worst-case money charge synchronously with
+    // the budget and token charges above, so concurrent calls
+    // cannot both spend the last micro-unit of a window. It is
+    // released in `finish` when the settled ledger charge lands
+    // (and by the `finally` safety net if execution throws).
+    let costReservation: CostReservation | undefined;
+    if (
+      price !== undefined &&
+      costPolicy !== undefined &&
+      principal !== undefined &&
+      costEstimate > 0
+    ) {
+      costReservation = this.accountant.reserve(costEstimate, {
+        ...(costPolicy.maxMicroUnitsPerDay !== undefined
+          ? { dayKey: CostAccountant.dayWindowKey(principal, this.now()) }
+          : {}),
+        ...(costPolicy.maxMicroUnitsPerSession !== undefined &&
+        sessionId !== undefined
+          ? {
+              sessionKey: CostAccountant.sessionWindowKey(principal, sessionId),
+            }
+          : {}),
+      });
+    }
+    const costCtxFor = (deliveredBytes: number): CostFinishCtx | undefined => {
+      if (price === undefined) return undefined;
+      const amountMicroUnits = settledChargeMicroUnits(price, deliveredBytes);
+      return {
+        audit: {
+          ...(principal !== undefined ? { principal } : {}),
+          charged: true,
+          amountMicroUnits,
+          priceBasis: price.basis,
+          unitMicroUnits: price.microUnits,
+          ...(price.basis === "per-byte" ? { deliveredBytes } : {}),
+        },
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        ...(costReservation !== undefined ? { reservation: costReservation } : {}),
+        ledger: {
+          ...(principal !== undefined ? { principal } : {}),
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          priceBasis: price.basis,
+          unitMicroUnits: price.microUnits,
+          ...(price.basis === "per-byte" ? { deliveredBytes } : {}),
+          amountMicroUnits,
+        },
+      };
+    };
     const settleBytes = (deliveredBytes: number): void => {
       if (sessionState !== undefined && !bytesSettled) {
         bytesSettled = true;
@@ -3204,6 +3586,7 @@ export class ToolCallSandbox {
             capabilityCtx,
             undefined,
             rateAudit,
+            costCtxFor(0),
           );
         }
         if (err === TIMEOUT_MARKER) {
@@ -3223,6 +3606,7 @@ export class ToolCallSandbox {
             capabilityCtx,
             undefined,
             rateAudit,
+            costCtxFor(0),
           );
         }
         const code = err instanceof ToolError ? err.code : "TOOL_ERROR";
@@ -3243,6 +3627,7 @@ export class ToolCallSandbox {
           capabilityCtx,
           undefined,
           rateAudit,
+          costCtxFor(0),
         );
       } finally {
         if (timer !== undefined) clearTimeout(timer);
@@ -3268,6 +3653,7 @@ export class ToolCallSandbox {
           executedCtx,
           capabilityCtx,
           rateAudit,
+          costCtxFor,
         });
       }
 
@@ -3300,11 +3686,12 @@ export class ToolCallSandbox {
             capabilityCtx,
             undefined,
             rateAudit,
+            costCtxFor(0),
           );
         }
       }
 
-      // Gate 9: redact before the output cap, so byte accounting
+      // Gate 10: redact before the output cap, so byte accounting
       // and truncation operate on the text actually delivered and
       // a secret can never survive in a truncated prefix.
       let outputRedactions: RedactionSummary | undefined;
@@ -3340,10 +3727,13 @@ export class ToolCallSandbox {
         capabilityCtx,
         outputRedactions,
         rateAudit,
+        costCtxFor(deliveredBytes),
       );
     } finally {
-      // Safety net for unexpected throws: never leak a byte reservation.
+      // Safety net for unexpected throws: never leak a byte
+      // reservation or a cost reservation.
       settleBytes(0);
+      this.accountant.release(costReservation);
       this.active -= 1;
       options.signal?.removeEventListener("abort", onCallerAbort);
     }
@@ -3388,6 +3778,7 @@ export class ToolCallSandbox {
       | undefined;
     capabilityCtx?: { capabilities: ToolCapability[]; approval?: ApprovalAudit } | undefined;
     rateAudit?: RateLimitAudit | undefined;
+    costCtxFor: (deliveredBytes: number) => CostFinishCtx | undefined;
   }): Promise<ExecutionResult> {
     const iterator = ctx.iterable[Symbol.asyncIterator]();
     const strict = this.redactionModeFor(ctx.name) === "strict";
@@ -3429,6 +3820,7 @@ export class ToolCallSandbox {
         ctx.capabilityCtx,
         redactions,
         ctx.rateAudit,
+        ctx.costCtxFor(deliveredBytes),
       );
     };
     // Race one awaitable step against the deadline and caller
@@ -3708,8 +4100,10 @@ export class ToolCallSandbox {
    * Gates previewed, in the same order `execute` applies them:
    * allowlist, manifest pin, argument validation, capability policy,
    * rate limit (simulated token buckets, cloned from real state),
-   * session existence, and session budget (via the shared
-   * `budgetExhaustion` verdict). Handlers never run, the approver
+   * session existence, session budget (via the shared
+   * `budgetExhaustion` verdict), and the per-principal cost
+   * budget (simulated worst-case charges against settled plus
+   * reserved spend). Handlers never run, the approver
    * is never consulted, no budget is charged, and no execution
    * audit entry is written; each verdict is recorded in the
    * separate plan audit log (`planAuditLog()`), marked
@@ -3796,6 +4190,19 @@ export class ToolCallSandbox {
       return sim;
     };
 
+    // Simulated cost-budget spend per window key, seeded lazily
+    // from settled-plus-reserved totals; the real ledger and
+    // reservations are never written by planning.
+    const simulatedCostSpend = new Map<string, number>();
+    const simCostSpend = (key: string, seed: () => number): number => {
+      let value = simulatedCostSpend.get(key);
+      if (value === undefined) {
+        value = seed();
+        simulatedCostSpend.set(key, value);
+      }
+      return value;
+    };
+
     const entries: PlanEntry[] = calls.map((call, index) => {
       const malformed =
         call === null ||
@@ -3837,6 +4244,7 @@ export class ToolCallSandbox {
       let circuit: CircuitSnapshot | undefined;
       let manifest: ManifestAudit | undefined;
       let rateLimit: RateLimitAudit | undefined;
+      let cost: CostAudit | undefined;
 
       const tool = malformed ? undefined : this.tools.get(toolName);
       if (malformed) {
@@ -3983,6 +4391,120 @@ export class ToolCallSandbox {
               rateLimit = { ...unchargedRate(), limitedBy, retryAfterMs };
               rateDenied = true;
             }
+            // Cost-budget preview, in execute's order: after the
+            // session budget, judged on the worst-case charge at
+            // the effective output cap. Simulated spend accumulates
+            // only on allow / needs-approval verdicts, exactly as
+            // the simulated budget and buckets do.
+            const price = tool.price as NormalizedToolPrice | undefined;
+            const costPolicy = this.costBudgetPolicy?.perPrincipal;
+            const previewCost = (
+              capBytes: number,
+            ):
+              | { denied: true; errorCode: string; reason: string; audit: CostAudit }
+              | { denied: false; audit?: CostAudit } => {
+              if (price === undefined) return { denied: false };
+              const estimate = worstCaseChargeMicroUnits(price, capBytes);
+              const base: CostAudit = {
+                ...(principal !== undefined ? { principal } : {}),
+                charged: false,
+                amountMicroUnits: 0,
+                priceBasis: price.basis,
+                unitMicroUnits: price.microUnits,
+              };
+              if (
+                price.microUnits > 0 &&
+                costPolicy !== undefined &&
+                principal === undefined
+              ) {
+                return {
+                  denied: true,
+                  errorCode: "PRINCIPAL_REQUIRED",
+                  reason: `tool "${toolName}" is priced and cost budgeted per principal; supply a principal (or run in a session) so the charge can be attributed`,
+                  audit: base,
+                };
+              }
+              if (costPolicy === undefined || principal === undefined || estimate === 0) {
+                return {
+                  denied: false,
+                  audit: { ...base, charged: true, amountMicroUnits: estimate },
+                };
+              }
+              const nowMs = this.now();
+              const dayLimit = costPolicy.maxMicroUnitsPerDay;
+              const dayKey = CostAccountant.dayWindowKey(principal, nowMs);
+              const daySpent =
+                dayLimit !== undefined
+                  ? simCostSpend(dayKey, () =>
+                      this.accountant.daySpend(principal, nowMs),
+                    )
+                  : undefined;
+              const sessionLimit = costPolicy.maxMicroUnitsPerSession;
+              const sessionKey =
+                sessionId !== undefined
+                  ? CostAccountant.sessionWindowKey(principal, sessionId)
+                  : undefined;
+              const sessionSpent =
+                sessionLimit !== undefined && sessionId !== undefined
+                  ? simCostSpend(sessionKey as string, () =>
+                      this.accountant.sessionSpend(principal, sessionId),
+                    )
+                  : undefined;
+              const exhaustedWindow =
+                dayLimit !== undefined && (daySpent as number) + estimate > dayLimit
+                  ? ("day" as const)
+                  : sessionLimit !== undefined &&
+                      sessionSpent !== undefined &&
+                      sessionSpent + estimate > sessionLimit
+                    ? ("session" as const)
+                    : undefined;
+              const spendFields = {
+                ...(dayLimit !== undefined
+                  ? {
+                      daySpentMicroUnits:
+                        (daySpent as number) +
+                        (exhaustedWindow === undefined ? estimate : 0),
+                      dayLimitMicroUnits: dayLimit,
+                    }
+                  : {}),
+                ...(sessionLimit !== undefined && sessionSpent !== undefined
+                  ? {
+                      sessionSpentMicroUnits:
+                        sessionSpent + (exhaustedWindow === undefined ? estimate : 0),
+                      sessionLimitMicroUnits: sessionLimit,
+                    }
+                  : {}),
+              };
+              if (exhaustedWindow !== undefined) {
+                return {
+                  denied: true,
+                  errorCode: "COST_BUDGET_EXHAUSTED",
+                  reason:
+                    exhaustedWindow === "day"
+                      ? `principal cost budget exhausted for tool "${toolName}": ${daySpent} + ${estimate} micro-units would exceed the daily limit of ${dayLimit}`
+                      : `principal cost budget exhausted for tool "${toolName}": ${sessionSpent} + ${estimate} micro-units would exceed the session limit of ${sessionLimit}`,
+                  audit: { ...base, exhaustedWindow, ...spendFields },
+                };
+              }
+              if (dayLimit !== undefined) {
+                simulatedCostSpend.set(dayKey, (daySpent as number) + estimate);
+              }
+              if (sessionLimit !== undefined && sessionKey !== undefined) {
+                simulatedCostSpend.set(
+                  sessionKey,
+                  (sessionSpent as number) + estimate,
+                );
+              }
+              return {
+                denied: false,
+                audit: {
+                  ...base,
+                  charged: true,
+                  amountMicroUnits: estimate,
+                  ...spendFields,
+                },
+              };
+            };
             if (rateDenied) {
               // Verdict stays deny; estimated stays zero.
             } else if (sessionId !== undefined && !this.sessions.has(sessionId)) {
@@ -4016,6 +4538,15 @@ export class ToolCallSandbox {
                         Math.max(0, state.budget.maxOutputBytes - sim.usedOutputBytes),
                       )
                     : requestedCap;
+                const costPreview = previewCost(outputBytesCap);
+                if (costPreview.denied) {
+                  errorCode = costPreview.errorCode;
+                  reason = costPreview.reason;
+                  cost = costPreview.audit;
+                  projectedBudget = projectedOf(sessionId, sim);
+                  if (rateApplies) rateLimit = unchargedRate();
+                } else {
+                cost = costPreview.audit;
                 estimated = { calls: 1, costUnits, outputBytesCap };
                 sim.usedCalls += 1;
                 sim.usedCostUnits += costUnits;
@@ -4040,8 +4571,17 @@ export class ToolCallSandbox {
                       : {}),
                   };
                 }
+                }
               }
             } else {
+              const costPreview = previewCost(requestedCap);
+              if (costPreview.denied) {
+                errorCode = costPreview.errorCode;
+                reason = costPreview.reason;
+                cost = costPreview.audit;
+                if (rateApplies) rateLimit = unchargedRate();
+              } else {
+              cost = costPreview.audit;
               estimated = { calls: 1, costUnits, outputBytesCap: requestedCap };
               verdict = needsApproval ? "needs-approval" : "allow";
               reason = needsApproval
@@ -4061,6 +4601,7 @@ export class ToolCallSandbox {
                       }
                     : {}),
                 };
+              }
               }
             }
             if (needsApproval && approvalQuorum !== undefined && verdict === "needs-approval") {
@@ -4084,6 +4625,9 @@ export class ToolCallSandbox {
       if (rateLimit?.principal !== undefined) {
         rateLimit = { ...rateLimit, principal: scrub(rateLimit.principal) };
       }
+      if (cost?.principal !== undefined) {
+        cost = { ...cost, principal: scrub(cost.principal) };
+      }
       this.planSeq += 1;
       const auditEntry: PlanAuditEntry = {
         seq: this.planSeq,
@@ -4100,6 +4644,7 @@ export class ToolCallSandbox {
         ...(circuit !== undefined ? { circuit: { ...circuit } } : {}),
         ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
         ...(rateLimit !== undefined ? { rateLimit: { ...rateLimit } } : {}),
+        ...(cost !== undefined ? { cost: { ...cost } } : {}),
       };
       this.planAudit.push(auditEntry);
       while (this.planAudit.length > this.auditCapacity) this.planAudit.shift();
@@ -4124,6 +4669,7 @@ export class ToolCallSandbox {
         ...(circuit !== undefined ? { circuit: { ...circuit } } : {}),
         ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
         ...(rateLimit !== undefined ? { rateLimit: { ...rateLimit } } : {}),
+        ...(cost !== undefined ? { cost: { ...cost } } : {}),
       };
     });
 

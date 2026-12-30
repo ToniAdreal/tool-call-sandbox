@@ -400,6 +400,43 @@ async function main(): Promise<void> {
       ` tool=${report.tools[0]?.tool} principal=${report.principals[0]?.principal}`,
   );
 
+  console.log("\nCost accounting (priced tool, per-principal daily ceiling):");
+  const metered = new ToolCallSandbox({
+    costBudget: { perPrincipal: { maxMicroUnitsPerDay: 500 } },
+  });
+  metered.register({
+    name: "summarize",
+    description: "Summarize a document with a paid model.",
+    capabilities: ["network"],
+    inputSchema: {
+      type: "object",
+      required: ["doc"],
+      additionalProperties: false,
+      properties: { doc: { type: "string" } },
+    },
+    price: { perCallMicroUnits: 250 },
+    handler: (args) => `summary of ${String(args["doc"])}`,
+  });
+  for (const doc of ["q3-report", "q4-report", "q1-report"]) {
+    const result = await metered.execute(
+      "summarize",
+      { doc },
+      { principal: "agent-1" },
+    );
+    console.log(
+      `#${result.auditSeq} summarize (${doc}) -> ${result.decision}` +
+        (result.ok
+          ? ` ${JSON.stringify(result.output)} | charged=${result.cost?.amountMicroUnits} micro-units daySpent=${result.cost?.daySpentMicroUnits}/${result.cost?.dayLimitMicroUnits}`
+          : ` ${result.errorCode} window=${result.cost?.exhaustedWindow} daySpent=${result.cost?.daySpentMicroUnits}/${result.cost?.dayLimitMicroUnits}`),
+    );
+  }
+  const spend = metered.spendReport();
+  console.log(
+    `  spend report: entries=${spend.entries} total=${spend.totalMicroUnits} micro-units` +
+      ` tool=${spend.byTool[0]?.tool}:${spend.byTool[0]?.amountMicroUnits}` +
+      ` principal=${spend.byPrincipal[0]?.principal}:${spend.byPrincipal[0]?.amountMicroUnits}`,
+  );
+
   console.log("\nAudit trail (NDJSON):");
   console.log(sandbox.auditNdjson());
   console.log(guarded.auditNdjson());
