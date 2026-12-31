@@ -159,3 +159,19 @@ export {
   type CassetteResultSnapshot,
   type ToolExecutor,
 } from "./cassette.js";
+export {
+  applyOutputQuarantine,
+  normalizeOutputQuarantine,
+  scanUntrustedOutput,
+  wrapUntrustedOutput,
+  type NormalizedOutputQuarantinePolicy,
+  type OutputQuarantinePolicy,
+  type OutputTrust,
+  type QuarantineCategory,
+  type QuarantineFinding,
+  type QuarantineMode,
+  type QuarantineResult,
+  type QuarantineSeverity,
+  type QuarantineSummary,
+  type QuarantineVerdict,
+} from "./quarantine.js";

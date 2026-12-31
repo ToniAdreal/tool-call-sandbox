@@ -47,6 +47,13 @@ import {
   type SandboxRateLimitPolicy,
 } from "./ratelimit.js";
 import {
+  applyOutputQuarantine,
+  normalizeOutputQuarantine,
+  type NormalizedOutputQuarantinePolicy,
+  type OutputQuarantinePolicy,
+  type QuarantineSummary,
+} from "./quarantine.js";
+import {
   CostAccountant,
   normalizeCostBudget,
   normalizeToolPrice,
@@ -90,6 +97,18 @@ export type {
 } from "./resilience.js";
 
 export type { RedactionCategory, RedactionMode, RedactionSummary } from "./redact.js";
+export type {
+  NormalizedOutputQuarantinePolicy,
+  OutputQuarantinePolicy,
+  OutputTrust,
+  QuarantineCategory,
+  QuarantineFinding,
+  QuarantineMode,
+  QuarantineResult,
+  QuarantineSeverity,
+  QuarantineSummary,
+  QuarantineVerdict,
+} from "./quarantine.js";
 
 export type {
   CostAudit,
@@ -147,7 +166,11 @@ export type {
  *                   messages, and audit free text (strict by
  *                   default; a tool may explicitly opt out, and
  *                   the opt-out itself is written to the audit log)
- *  11. output cap — serialized output is truncated to a byte budget
+ *  11. quarantine — output from a tool declared untrusted
+ *                   (third-party content) is scanned for
+ *                   prompt-injection shapes and wrapped, stripped,
+ *                   or withheld before it reaches the model
+ *  12. output cap — serialized output is truncated to a byte budget
  *
  * Every call, allowed or not, produces an audit entry. The audit log
  * stores a SHA-256 hash of the canonicalized arguments, never the
@@ -473,6 +496,18 @@ export interface ToolDefinition {
    */
   redaction?: RedactionMode;
   /**
+   * Untrusted-output quarantine policy. Declare
+   * `{ trust: "untrusted", mode: "wrap" | "strip" | "block" }`
+   * for tools returning third-party content (web, email, retrieved
+   * documents): output is scanned for prompt-injection shapes and
+   * fenced as data, stripped of flagged spans, or withheld.
+   * Overrides the sandbox default; `{ trust: "trusted" }` opts a
+   * tool out of a sandbox-wide untrusted default, visibly in the
+   * audit log. Normalized at registration; `listTools()` reports
+   * the effective policy. See `quarantine.ts`.
+   */
+  outputQuarantine?: OutputQuarantinePolicy;
+  /**
    * The tool author declares that re-running the handler with the
    * same arguments is safe. Required for a retry policy with
    * `maxAttempts > 1`; registration refuses retry without it.
@@ -579,6 +614,12 @@ export interface SandboxOptions {
    * model or the log. Per-tool `redaction` overrides this.
    */
   redaction?: RedactionMode;
+  /**
+   * Default untrusted-output quarantine policy for every tool.
+   * A tool's own `outputQuarantine` overrides it. Omit for no
+   * quarantine (trusted output, unchanged behavior).
+   */
+  outputQuarantine?: OutputQuarantinePolicy;
   /** Injectable backoff sleep for deterministic tests. */
   sleep?: (ms: number) => Promise<void>;
   /** Injectable randomness in [0, 1] for retry jitter. */
@@ -629,6 +670,10 @@ export interface ExecuteOptions {
    * timeout still applies). Throwing stops the stream with
    * `STREAM_CONSUMER_ERROR`. With a retry policy, slices are
    * delivered per attempt, so a retried stream can re-deliver.
+   * An untrusted-quarantine tool's stream is buffered instead:
+   * no slices are delivered, and the quarantined text arrives
+   * only in the result `output` (or as one chunk via
+   * `executeStream`).
    */
   onChunk?: (chunk: StreamChunk) => void | Promise<void>;
 }
@@ -653,6 +698,8 @@ export interface AuditEntry {
   approval?: ApprovalAudit;
   /** Redaction mode and counts for this call; never the values. */
   redactions: RedactionSummary;
+  /** Quarantine verdict and counts, present when a policy applies. */
+  quarantine?: QuarantineSummary;
   /** Attempt record, present when the tool declares resilience. */
   resilience?: ResilienceAudit;
   /** Streaming accounting, present when the handler streamed. */
@@ -691,6 +738,12 @@ export interface ExecutionResult {
   approval?: ApprovalAudit;
   /** Redaction mode and counts for this call; never the values. */
   redactions: RedactionSummary;
+  /**
+   * Untrusted-output quarantine accounting, present when a policy
+   * applies to the tool. `blocked` verdicts deny with
+   * `OUTPUT_QUARANTINED` and deliver only a placeholder.
+   */
+  quarantine?: QuarantineSummary;
   /**
    * Retry/circuit summary, present when the tool declares
    * resilience. `auditSeq` names the final attempt's audit entry;
@@ -1307,6 +1360,7 @@ export class ToolCallSandbox {
   private readonly approver: Approver | undefined;
   private readonly approvalTimeoutMs: number;
   private readonly redactionMode: RedactionMode;
+  private readonly outputQuarantinePolicy: NormalizedOutputQuarantinePolicy | undefined;
   private readonly breakers = new Map<string, CircuitBreaker>();
   private readonly rateLimitPolicy: NormalizedSandboxRateLimitPolicy | undefined;
   private readonly toolBuckets = new Map<string, TokenBucket>();
@@ -1345,6 +1399,10 @@ export class ToolCallSandbox {
       throw new ToolError("INVALID_OPTION", 'redaction must be "strict" or "off"');
     }
     this.redactionMode = options.redaction ?? "strict";
+    this.outputQuarantinePolicy = normalizeOutputQuarantine(
+      options.outputQuarantine,
+      "sandbox options",
+    );
     if (options.sleep !== undefined && typeof options.sleep !== "function") {
       throw new ToolError("INVALID_OPTION", "sleep must be a function");
     }
@@ -1391,6 +1449,10 @@ export class ToolCallSandbox {
         `tool "${tool.name}" redaction must be "strict" or "off"`,
       );
     }
+    const outputQuarantine = normalizeOutputQuarantine(
+      tool.outputQuarantine,
+      `tool "${tool.name}"`,
+    );
     const resilience = normalizeResilience(tool.resilience, tool.name, tool.idempotent);
     const rateLimit = normalizeToolRateLimit(tool.rateLimit, tool.name);
     const price = normalizeToolPrice(tool.price, tool.name);
@@ -1402,10 +1464,14 @@ export class ToolCallSandbox {
       description: manifest.description,
       inputSchema: cloneManifestValue(manifest.inputSchema),
       capabilities: [...capabilities],
+      ...(outputQuarantine !== undefined
+        ? { outputQuarantine: outputQuarantine as unknown as OutputQuarantinePolicy }
+        : {}),
       ...(resilience !== undefined ? { resilience } : {}),
       ...(rateLimit !== undefined ? { rateLimit } : {}),
       ...(price !== undefined ? { price: price as unknown as ToolPrice } : {}),
     };
+    if (outputQuarantine === undefined) delete stored.outputQuarantine;
     if (resilience === undefined) delete stored.resilience;
     if (rateLimit === undefined) delete stored.rateLimit;
     if (price === undefined) delete stored.price;
@@ -1800,6 +1866,8 @@ export class ToolCallSandbox {
     costUnits: number;
     capabilities: ToolCapability[];
     redaction: RedactionMode;
+    /** Effective output-quarantine policy, or null when none applies. */
+    outputQuarantine: NormalizedOutputQuarantinePolicy | null;
     idempotent: boolean;
     resilience?: NormalizedResiliencePolicy;
     /** Effective per-tool rate-limit policy, or null when unlimited. */
@@ -1818,6 +1886,10 @@ export class ToolCallSandbox {
         costUnits: costUnits ?? 1,
         capabilities: [...(capabilities ?? ["destructive"])],
         redaction: redaction ?? this.redactionMode,
+        outputQuarantine: (() => {
+          const policy = this.quarantinePolicyFor(name);
+          return policy === undefined ? null : { ...policy };
+        })(),
         idempotent: idempotent === true,
         manifestFingerprint: (this.manifests.get(name) as ManifestState).pinnedFingerprint,
         manifestStatus:
@@ -2182,6 +2254,21 @@ export class ToolCallSandbox {
     return this.tools.get(tool)?.redaction ?? this.redactionMode;
   }
 
+  /**
+   * Effective quarantine policy for a call: the tool's normalized
+   * declaration wins over the sandbox default. `undefined` means
+   * no policy applies and output is delivered as before.
+   */
+  private quarantinePolicyFor(
+    tool: string,
+  ): NormalizedOutputQuarantinePolicy | undefined {
+    return (
+      (this.tools.get(tool)?.outputQuarantine as
+        | NormalizedOutputQuarantinePolicy
+        | undefined) ?? this.outputQuarantinePolicy
+    );
+  }
+
   private finish(
     startedAt: number,
     tool: string,
@@ -2329,6 +2416,14 @@ export class ToolCallSandbox {
           }
         : {}),
       redactions: { ...redactions, byCategory: { ...redactions.byCategory } },
+      ...(partial.quarantine !== undefined
+        ? {
+            quarantine: {
+              ...partial.quarantine,
+              byCategory: { ...partial.quarantine.byCategory },
+            },
+          }
+        : {}),
       ...(partial.stream !== undefined ? { stream: { ...partial.stream } } : {}),
       ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
       ...(cleanRateLimit !== undefined ? { rateLimit: { ...cleanRateLimit } } : {}),
@@ -2383,6 +2478,14 @@ export class ToolCallSandbox {
     }
     return {
       ...cleanPartial,
+      ...(partial.quarantine !== undefined
+        ? {
+            quarantine: {
+              ...partial.quarantine,
+              byCategory: { ...partial.quarantine.byCategory },
+            },
+          }
+        : {}),
       ...(partial.stream !== undefined ? { stream: { ...partial.stream } } : {}),
       tool,
       durationMs,
@@ -3649,6 +3752,7 @@ export class ToolCallSandbox {
           callerSignal: options.signal,
           isCallerCancelled: () => callerCancelled,
           onChunk: options.onChunk,
+          quarantinePolicy: this.quarantinePolicyFor(name),
           settleBytes,
           executedCtx,
           capabilityCtx,
@@ -3701,16 +3805,53 @@ export class ToolCallSandbox {
         outputRedactions = scrubbed.summary;
       }
 
+      // Gate 11: quarantine untrusted output after redaction and
+      // before the cap, so the envelope/placeholder bytes are what
+      // byte accounting and truncation operate on. A blocked
+      // verdict withholds the payload: the placeholder is the
+      // output, the decision is deny, and delivered bytes (the
+      // placeholder) still charge the session.
+      let quarantine: QuarantineSummary | undefined;
+      const quarantinePolicy = this.quarantinePolicyFor(name);
+      if (quarantinePolicy !== undefined) {
+        const result = applyOutputQuarantine(text, name, quarantinePolicy);
+        text = result.text;
+        quarantine = result.summary;
+      }
+
       const bytes = Buffer.from(text, "utf8");
       const outputBytes = bytes.length;
       let truncated = false;
       let output = text;
       if (outputBytes > effectiveMaxOutputBytes) {
         truncated = true;
-        output = bytes.subarray(0, effectiveMaxOutputBytes).toString("utf8");
+        output = truncateToBytes(text, effectiveMaxOutputBytes);
       }
       const deliveredBytes = Buffer.byteLength(output, "utf8");
       settleBytes(deliveredBytes);
+
+      if (quarantine?.verdict === "blocked") {
+        return this.finish(
+          startedAt,
+          name,
+          args,
+          {
+            ok: false,
+            decision: "deny",
+            output,
+            truncated,
+            outputBytes,
+            errorCode: "OUTPUT_QUARANTINED",
+            errorMessage: `tool "${name}" output quarantined: ${quarantine.total} injection finding${quarantine.total === 1 ? "" : "s"} at or above ${quarantinePolicy?.blockOn ?? "high"} severity; payload withheld`,
+            quarantine,
+          },
+          executedCtx(deliveredBytes),
+          capabilityCtx,
+          outputRedactions,
+          rateAudit,
+          costCtxFor(deliveredBytes),
+        );
+      }
 
       return this.finish(
         startedAt,
@@ -3722,6 +3863,7 @@ export class ToolCallSandbox {
           output,
           truncated,
           outputBytes,
+          ...(quarantine !== undefined ? { quarantine } : {}),
         },
         executedCtx(deliveredBytes),
         capabilityCtx,
@@ -3768,6 +3910,7 @@ export class ToolCallSandbox {
     callerSignal?: AbortSignal | undefined;
     isCallerCancelled: () => boolean;
     onChunk?: ((chunk: StreamChunk) => void | Promise<void>) | undefined;
+    quarantinePolicy?: NormalizedOutputQuarantinePolicy | undefined;
     settleBytes: (deliveredBytes: number) => void;
     executedCtx: (deliveredBytes: number) =>
       | {
@@ -3789,12 +3932,13 @@ export class ToolCallSandbox {
     let deliveredChunks = 0;
     let sourceChunks = 0;
 
-    const streamAudit = (cutoff?: StreamCutoff): StreamAudit => ({
-      sourceChunks,
-      deliveredChunks,
-      deliveredBytes,
-      ...(cutoff !== undefined ? { cutoff } : {}),
-    });
+    // Untrusted streams are buffered, never delivered chunk by
+    // chunk: an injection split across chunks must be scanned
+    // whole, and no raw slice may reach the consumer before the
+    // verdict. The buffered text is quarantined here, at the one
+    // exit every stream verdict funnels through, then truncated
+    // to the cap like non-streaming output.
+    const bufferedForQuarantine = ctx.quarantinePolicy?.trust === "untrusted";
     const finishStream = (
       partial: {
         ok: boolean;
@@ -3805,22 +3949,54 @@ export class ToolCallSandbox {
       },
       cutoff?: StreamCutoff,
     ): ExecutionResult => {
-      ctx.settleBytes(deliveredBytes);
+      let output = deliveredParts.join("");
+      let finalBytes = deliveredBytes;
+      let finalChunks = deliveredChunks;
+      let truncated = partial.truncated;
+      let quarantine: QuarantineSummary | undefined;
+      let verdict = partial;
+      if (ctx.quarantinePolicy !== undefined) {
+        const result = applyOutputQuarantine(output, ctx.name, ctx.quarantinePolicy);
+        quarantine = result.summary;
+        if (bufferedForQuarantine) {
+          output = truncateToBytes(result.text, ctx.effectiveMaxOutputBytes);
+          if (output.length < result.text.length) truncated = true;
+          finalBytes = Buffer.byteLength(output, "utf8");
+          finalChunks = output.length > 0 ? 1 : 0;
+          if (quarantine.verdict === "blocked" && partial.ok) {
+            verdict = {
+              ok: false,
+              decision: "deny",
+              truncated,
+              errorCode: "OUTPUT_QUARANTINED",
+              errorMessage: `tool "${ctx.name}" output quarantined: ${quarantine.total} injection finding${quarantine.total === 1 ? "" : "s"} at or above ${ctx.quarantinePolicy.blockOn} severity; payload withheld`,
+            };
+          }
+        }
+      }
+      ctx.settleBytes(finalBytes);
       return this.finish(
         ctx.startedAt,
         ctx.name,
         ctx.args,
         {
-          ...partial,
-          output: deliveredParts.join(""),
-          outputBytes: deliveredBytes,
-          stream: streamAudit(cutoff),
+          ...verdict,
+          truncated,
+          output,
+          outputBytes: finalBytes,
+          ...(quarantine !== undefined ? { quarantine } : {}),
+          stream: {
+            sourceChunks,
+            deliveredChunks: finalChunks,
+            deliveredBytes: finalBytes,
+            ...(cutoff !== undefined ? { cutoff } : {}),
+          },
         },
-        ctx.executedCtx(deliveredBytes),
+        ctx.executedCtx(finalBytes),
         ctx.capabilityCtx,
         redactions,
         ctx.rateAudit,
-        ctx.costCtxFor(deliveredBytes),
+        ctx.costCtxFor(finalBytes),
       );
     };
     // Race one awaitable step against the deadline and caller
@@ -3879,7 +4055,7 @@ export class ToolCallSandbox {
         deliveredParts.push(slice);
         deliveredBytes += sliceBytes;
         deliveredChunks += 1;
-        if (ctx.onChunk !== undefined) {
+        if (ctx.onChunk !== undefined && !bufferedForQuarantine) {
           try {
             await raceDeadline(
               Promise.resolve().then(() =>
@@ -4030,6 +4206,7 @@ export class ToolCallSandbox {
       else options.signal.addEventListener("abort", onCallerAbort, { once: true });
     }
     const queue: StreamChunk[] = [];
+    let yieldedChunks = 0;
     let notify: (() => void) | undefined;
     const wake = (): void => {
       const pending = notify;
@@ -4061,13 +4238,15 @@ export class ToolCallSandbox {
           continue;
         }
         const chunk = queue.shift() as StreamChunk;
+        yieldedChunks += 1;
         yield { type: "chunk", chunk };
       }
       const final = result as ExecutionResult;
       // Non-streaming handler: surface its output as one chunk so
       // consumers see a uniform event shape.
       if (
-        final.stream === undefined &&
+        yieldedChunks === 0 &&
+        (final.stream === undefined || final.quarantine?.trust === "untrusted") &&
         final.output !== undefined &&
         final.output.length > 0
       ) {
