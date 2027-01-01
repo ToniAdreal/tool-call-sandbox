@@ -175,3 +175,19 @@ export {
   type QuarantineSummary,
   type QuarantineVerdict,
 } from "./quarantine.js";
+export {
+  DelegationRegistry,
+  DEFAULT_DELEGATION_MAX_DEPTH,
+  MAX_DELEGATION_DEPTH,
+  type DelegationArgConstraint,
+  type DelegationArgConstraints,
+  type DelegationAudit,
+  type DelegationBudget,
+  type DelegationChainLink,
+  type DelegationGrant,
+  type DelegationReservation,
+  type DelegationRootSpec,
+  type DelegationSpec,
+  type DelegationStatus,
+  type DelegationVerdict,
+} from "./delegation.js";

@@ -69,6 +69,26 @@ import {
   type SpendReport,
   type ToolPrice,
 } from "./cost.js";
+import {
+  DelegationRegistry,
+  type DelegationAudit,
+  type DelegationGrant,
+  type DelegationReservation,
+  type DelegationRootSpec,
+  type DelegationSpec,
+} from "./delegation.js";
+
+export type {
+  DelegationArgConstraint,
+  DelegationArgConstraints,
+  DelegationAudit,
+  DelegationBudget,
+  DelegationChainLink,
+  DelegationGrant,
+  DelegationRootSpec,
+  DelegationSpec,
+  DelegationStatus,
+} from "./delegation.js";
 
 export type {
   ManifestAudit,
@@ -148,29 +168,35 @@ export type {
  *                   last presented definition; rug-pull drift blocks
  *                   fail-closed before validation or approval
  *   3. validation — arguments must satisfy the tool's schema
- *   4. capability — declared tool capabilities (read / write / network /
+ *   4. delegation — a call carrying a `delegationId` must sit inside
+ *                   the subagent grant's narrowed authority (tool
+ *                   subset, argument constraints, budget share,
+ *                   expiry, depth); revoking any ancestor cascades.
+ *                   Checked before approval, so an out-of-scope
+ *                   subagent call never reaches an approver
+ *   5. capability — declared tool capabilities (read / write / network /
  *                   destructive) are checked against policy; destructive
  *                   calls can require human approval before execution
- *   5. rate limit — per-tool and per-principal token buckets bound
+ *   6. rate limit — per-tool and per-principal token buckets bound
  *                   call rate; tokens are charged only on admitted
  *                   calls, so earlier denials spend nothing and a
  *                   rate-limited call spends no session budget
- *   6. budget     — session quotas (calls / delivered bytes / cost units)
+ *   7. budget     — session quotas (calls / delivered bytes / cost units)
  *                   are checked and reserved before anything executes
- *   7. cost       — a priced tool's worst-case money charge is checked
+ *   8. cost       — a priced tool's worst-case money charge is checked
  *                   against the principal's per-day / per-session cost
  *                   budget; admitted charges land in the spend ledger
- *   8. concurrency — a hard cap on simultaneous executions
- *   9. timeout    — a per-call deadline, propagated via AbortSignal
- *  10. redaction  — secrets are scrubbed from output, error
+ *   9. concurrency — a hard cap on simultaneous executions
+ *  10. timeout    — a per-call deadline, propagated via AbortSignal
+ *  11. redaction  — secrets are scrubbed from output, error
  *                   messages, and audit free text (strict by
  *                   default; a tool may explicitly opt out, and
  *                   the opt-out itself is written to the audit log)
- *  11. quarantine — output from a tool declared untrusted
+ *  12. quarantine — output from a tool declared untrusted
  *                   (third-party content) is scanned for
  *                   prompt-injection shapes and wrapped, stripped,
  *                   or withheld before it reaches the model
- *  12. output cap — serialized output is truncated to a byte budget
+ *  13. output cap — serialized output is truncated to a byte budget
  *
  * Every call, allowed or not, produces an audit entry. The audit log
  * stores a SHA-256 hash of the canonicalized arguments, never the
@@ -224,6 +250,16 @@ export type {
  * `RATE_LIMITED` with the governing dimension and an exact
  * `retryAfterMs` from the injected clock. See `ratelimit.ts`.
  *
+ * Subagent delegation is opt-in per call: the operator issues a
+ * root grant (`createDelegationRoot`), a parent agent delegates a
+ * narrowed subset (`delegate` — tool subset, tightened argument
+ * constraints, a budget share within its remaining budget, no
+ * later expiry, bounded depth), and the subagent executes with
+ * `delegationId`. Every admitted delegated call charges every
+ * grant in the chain; revoking an ancestor denies descendants'
+ * next calls. Grants are in-process policy objects, not signed
+ * credentials. See `delegation.ts`.
+ *
  * Registration pins each tool's manifest fingerprint (name,
  * description, input schema, capabilities). `refreshTool()` presents
  * an upstream re-listing: an identical manifest swaps the definition
@@ -245,6 +281,8 @@ export interface ToolContext {
   sessionId?: string;
   /** Caller-declared principal identity, when one was supplied. */
   principal?: string;
+  /** Delegation grant the call runs under, when one was supplied. */
+  delegationId?: string;
 }
 
 /**
@@ -656,6 +694,17 @@ export interface ExecuteOptions {
    */
   principal?: string;
   /**
+   * Delegation grant id (`createDelegationRoot` / `delegate`)
+   * this call runs under. The call must sit inside the grant's
+   * narrowed authority — tool subset, argument constraints,
+   * budget share, expiry — or it denies by name before approval,
+   * rate limiting, and cost. A declared `principal` must match
+   * the grant's principal; with none declared, the grant's
+   * principal attributes the call (rate limit, cost, approver,
+   * handler). Omit for an undelegated call, as before.
+   */
+  delegationId?: string;
+  /**
    * Caller cancellation. Aborting forwards to the handler's
    * `ctx.signal`, closes a streaming handler's iterator, and ends
    * the call with `CANCELLED` (bytes already delivered stay
@@ -710,6 +759,8 @@ export interface AuditEntry {
   rateLimit?: RateLimitAudit;
   /** Cost accounting, present when the tool declares a price. */
   cost?: CostAudit;
+  /** Delegation accounting, present when the call carried a grant id. */
+  delegation?: DelegationAudit;
 }
 
 export interface ExecutionResult {
@@ -773,6 +824,13 @@ export interface ExecutionResult {
    * spend against the limit.
    */
   cost?: CostAudit;
+  /**
+   * Delegation accounting, present when the call carried a
+   * `delegationId`: the root-to-leaf chain, whether the budget
+   * share was charged, and the leaf grant's remaining share.
+   * Delegation denials name their code (`DELEGATION_*`).
+   */
+  delegation?: DelegationAudit;
 }
 
 
@@ -1339,6 +1397,12 @@ interface CostFinishCtx {
   };
 }
 
+interface DelegationFinishCtx {
+  audit: DelegationAudit;
+  /** Budget-share reservation to settle into used counters. */
+  reservation?: DelegationReservation;
+}
+
 export class ToolCallSandbox {
   private readonly tools = new Map<string, ToolDefinition>();
   private readonly manifests = new Map<string, ManifestState>();
@@ -1368,6 +1432,7 @@ export class ToolCallSandbox {
   private readonly toolRateStats = new Map<string, { admitted: number; rejected: number }>();
   private readonly costBudgetPolicy: NormalizedCostBudgetPolicy | undefined;
   private readonly accountant = new CostAccountant();
+  private readonly delegations: DelegationRegistry;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly randomFn: () => number;
 
@@ -1409,6 +1474,7 @@ export class ToolCallSandbox {
     if (options.random !== undefined && typeof options.random !== "function") {
       throw new ToolError("INVALID_OPTION", "random must be a function");
     }
+    this.delegations = new DelegationRegistry(this.now);
     this.rateLimitPolicy = normalizeSandboxRateLimit(options.rateLimit);
     this.costBudgetPolicy = normalizeCostBudget(options.costBudget);
     this.sleepFn =
@@ -1416,6 +1482,47 @@ export class ToolCallSandbox {
     this.randomFn = options.random ?? Math.random;
     if (this.maxConcurrent < 1) throw new ToolError("INVALID_OPTION", "maxConcurrent must be >= 1");
     if (this.auditCapacity < 1) throw new ToolError("INVALID_OPTION", "auditCapacity must be >= 1");
+  }
+
+  /**
+   * Issue root delegation authority to a parent agent: the tools
+   * it may call, optional argument constraints, a budget, an
+   * expiry, and a maximum delegation depth. The returned grant's
+   * `id` is what `delegate` and `execute(..., { delegationId })`
+   * take. Malformed specs throw `INVALID_DELEGATION`.
+   */
+  createDelegationRoot(spec: DelegationRootSpec): DelegationGrant {
+    return this.delegations.createRoot(spec);
+  }
+
+  /**
+   * Delegate a narrowed subset of a grant's authority to a
+   * subagent. Widening in any dimension — tools, argument
+   * constraints, budget share past the parent's remaining budget,
+   * expiry, depth — throws a named `DELEGATION_*` error and
+   * issues nothing. See `delegation.ts`.
+   */
+  delegate(parentId: string, spec: DelegationSpec): DelegationGrant {
+    return this.delegations.delegate(parentId, spec);
+  }
+
+  /**
+   * Revoke a delegation grant. The revocation cascades: every
+   * descendant's next call denies with `DELEGATION_REVOKED`, and
+   * no descendant can delegate further. Idempotent.
+   */
+  revokeDelegation(id: string, reason?: string): DelegationGrant {
+    return this.delegations.revoke(id, reason);
+  }
+
+  /** Snapshot one delegation grant, or `undefined` for an unknown id. */
+  delegationSnapshot(id: string): DelegationGrant | undefined {
+    return this.delegations.snapshot(id);
+  }
+
+  /** Snapshots of every delegation grant, in issuance order. */
+  listDelegations(): DelegationGrant[] {
+    return this.delegations.list();
   }
 
   /**
@@ -2206,6 +2313,14 @@ export class ToolCallSandbox {
         : {}),
       ...(entry.rateLimit !== undefined ? { rateLimit: { ...entry.rateLimit } } : {}),
       ...(entry.cost !== undefined ? { cost: { ...entry.cost } } : {}),
+      ...(entry.delegation !== undefined
+        ? {
+            delegation: {
+              ...entry.delegation,
+              chain: entry.delegation.chain.map((link) => ({ ...link })),
+            },
+          }
+        : {}),
     }));
   }
 
@@ -2288,6 +2403,7 @@ export class ToolCallSandbox {
       | "manifest"
       | "rateLimit"
       | "cost"
+      | "delegation"
     >,
     budgetCtx?: {
       sessionId: string;
@@ -2299,6 +2415,7 @@ export class ToolCallSandbox {
     outputRedactions?: RedactionSummary,
     rateAudit?: RateLimitAudit,
     costCtx?: CostFinishCtx,
+    delegationCtx?: DelegationFinishCtx,
   ): ExecutionResult {
     // Redaction, final pass: output was scrubbed before truncation
     // (its counts arrive as outputRedactions); here the remaining
@@ -2385,6 +2502,31 @@ export class ToolCallSandbox {
           : {}),
       };
     }
+    // Delegation settlement: an admitted call's budget-share
+    // reservation lands in the chain's used counters before the
+    // audit figures are read, so the record agrees with
+    // enforcement. Identities are scrubbed like the principal.
+    let cleanDelegation: DelegationAudit | undefined;
+    if (delegationCtx !== undefined) {
+      this.delegations.settle(delegationCtx.reservation);
+      const settled = this.delegations.auditFor(
+        delegationCtx.audit.grantId,
+        delegationCtx.audit.charged,
+        delegationCtx.audit.denialCode,
+      );
+      cleanDelegation = {
+        ...settled,
+        grantId: scrub(settled.grantId),
+        ...(settled.principal !== undefined
+          ? { principal: scrub(settled.principal) }
+          : {}),
+        chain: settled.chain.map((link) => ({
+          ...link,
+          grantId: scrub(link.grantId),
+          principal: scrub(link.principal),
+        })),
+      };
+    }
     const durationMs = Math.max(0, this.now() - startedAt);
     // Manifest state is derived here, in the one place every
     // verdict path funnels through, so allow/deny/timeout/error and
@@ -2428,6 +2570,14 @@ export class ToolCallSandbox {
       ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
       ...(cleanRateLimit !== undefined ? { rateLimit: { ...cleanRateLimit } } : {}),
       ...(cleanCost !== undefined ? { cost: { ...cleanCost } } : {}),
+      ...(cleanDelegation !== undefined
+        ? {
+            delegation: {
+              ...cleanDelegation,
+              chain: cleanDelegation.chain.map((link) => ({ ...link })),
+            },
+          }
+        : {}),
     });
     if (costCtx !== undefined && cleanCost !== undefined) {
       if (costCtx.ledger !== undefined) {
@@ -2509,6 +2659,14 @@ export class ToolCallSandbox {
       ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
       ...(cleanRateLimit !== undefined ? { rateLimit: { ...cleanRateLimit } } : {}),
       ...(cleanCost !== undefined ? { cost: { ...cleanCost } } : {}),
+      ...(cleanDelegation !== undefined
+        ? {
+            delegation: {
+              ...cleanDelegation,
+              chain: cleanDelegation.chain.map((link) => ({ ...link })),
+            },
+          }
+        : {}),
     };
   }
 
@@ -2621,6 +2779,12 @@ export class ToolCallSandbox {
             this.capabilityGateEnabled
               ? { capabilities: tool.capabilities ?? ["destructive"] }
               : undefined,
+            undefined,
+            undefined,
+            undefined,
+            options.delegationId !== undefined
+              ? { audit: this.delegations.auditFor(options.delegationId, false) }
+              : undefined,
           );
           this.annotateAudit(denied.auditSeq, {
             attempt: 0,
@@ -2729,7 +2893,7 @@ export class ToolCallSandbox {
     // remembered and denied at the rate gate, never silently
     // replaced by the fallback.
     const principalSupplied = options.principal !== undefined;
-    const principal = principalSupplied
+    let principal = principalSupplied
       ? normalizePrincipal(options.principal)
       : normalizePrincipal(sessionId);
 
@@ -2824,7 +2988,57 @@ export class ToolCallSandbox {
       );
     }
 
-    // Gate 4: capability policy and human approval. Runs after
+    // Gate 4: subagent delegation. A call carrying a delegationId
+    // must sit inside the grant's narrowed authority (tool subset,
+    // argument constraints, budget share, expiry, unrevoked
+    // chain, matching principal). Checked after validation (the
+    // constraints judge well-formed arguments) and before
+    // capability/quorum approval, rate limiting, session budget,
+    // and cost, so an out-of-scope subagent call never reaches an
+    // approver and spends no tokens, budget, or money. The share
+    // itself is reserved at admission below, after every gate,
+    // with a re-check there: revocation or expiry during an
+    // approval wait still blocks the call, and gate denials
+    // charge no share. With no explicit principal, the grant's
+    // principal attributes the call from here on (approver, rate
+    // bucket, cost ledger, handler); a malformed explicit
+    // principal is left for the rate gate's INVALID_PRINCIPAL.
+    let delegationCtx: DelegationFinishCtx | undefined;
+    if (options.delegationId !== undefined) {
+      const verdict = this.delegations.check(options.delegationId, {
+        tool: name,
+        args,
+        costUnits: tool.costUnits ?? 1,
+        ...(principalSupplied && principal !== undefined ? { principal } : {}),
+      });
+      delegationCtx = { audit: verdict.audit };
+      if (!verdict.allowed) {
+        return this.finish(
+          startedAt,
+          name,
+          args,
+          {
+            ok: false,
+            decision: "deny",
+            truncated: false,
+            outputBytes: 0,
+            errorCode: verdict.errorCode,
+            errorMessage: verdict.message,
+          },
+          zeroCtx,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          delegationCtx,
+        );
+      }
+      if (!principalSupplied && verdict.audit.principal !== undefined) {
+        principal = verdict.audit.principal;
+      }
+    }
+
+    // Gate 5: capability policy and human approval. Runs after
     // validation (the approver only sees well-formed calls) and
     // before budget reservation and the concurrency slot, so a
     // denied or unapproved call charges nothing and holds no slot
@@ -2871,6 +3085,10 @@ export class ToolCallSandbox {
                 decidedAt: new Date(this.now()).toISOString(),
               },
             },
+            undefined,
+            undefined,
+            undefined,
+            delegationCtx,
           );
         if (action === "deny") {
           return denyWith(
@@ -3169,7 +3387,7 @@ export class ToolCallSandbox {
       }
     }
 
-    // Gate 5: rate limit. Peeked here — after manifest, validation,
+    // Gate 6: rate limit. Peeked here — after manifest, validation,
     // and approval, so drift and approval denials spend no tokens —
     // but charged only at the reservation point below, in the same
     // synchronous step as the budget and concurrency slot. Budget
@@ -3200,6 +3418,8 @@ export class ToolCallSandbox {
         capabilityCtx,
         undefined,
         rateApplies ? { charged: false } : undefined,
+        undefined,
+        delegationCtx,
       );
     }
     if (principalPolicy !== undefined && principal === undefined) {
@@ -3219,6 +3439,8 @@ export class ToolCallSandbox {
         capabilityCtx,
         undefined,
         { charged: false },
+        undefined,
+        delegationCtx,
       );
     }
     if (principalPolicy !== undefined && principal !== undefined) {
@@ -3277,10 +3499,12 @@ export class ToolCallSandbox {
           limitedBy,
           retryAfterMs,
         },
+        undefined,
+        delegationCtx,
       );
     }
 
-    // Gate 6: session budget. Checked before execution, never after:
+    // Gate 7: session budget. Checked before execution, never after:
     // an over-budget call is denied by dimension and its handler does
     // not run. Calls and cost are known up front; bytes are enforced
     // against settled plus reserved bytes, with the reservation below
@@ -3313,6 +3537,8 @@ export class ToolCallSandbox {
                 : {}),
             }
           : undefined,
+        undefined,
+        delegationCtx,
       );
     }
     const costUnits = tool.costUnits ?? 1;
@@ -3357,11 +3583,13 @@ export class ToolCallSandbox {
                   : {}),
               }
             : undefined,
+          undefined,
+          delegationCtx,
         );
       }
     }
 
-    // Gate 7: cost budget. A priced tool's worst-case money
+    // Gate 8: cost budget. A priced tool's worst-case money
     // charge (per-byte prices at the full effective output cap,
     // tightened to the session's remaining byte allowance) is
     // checked against the principal's per-day, then per-session,
@@ -3441,6 +3669,7 @@ export class ToolCallSandbox {
         undefined,
         unchargedRateAudit(),
         deniedCostCtx(),
+        delegationCtx,
       );
     }
     if (
@@ -3488,11 +3717,12 @@ export class ToolCallSandbox {
           undefined,
           unchargedRateAudit(),
           deniedCostCtx(exhaustedWindow),
+          delegationCtx,
         );
       }
     }
 
-    // Gate 8: concurrency cap. Excess calls are denied, not queued,
+    // Gate 9: concurrency cap. Excess calls are denied, not queued,
     // so a burst cannot build up unbounded pending work.
     if (this.active >= this.maxConcurrent) {
       return this.finish(
@@ -3512,6 +3742,7 @@ export class ToolCallSandbox {
         undefined,
         unchargedRateAudit(),
         deniedCostCtx(),
+        delegationCtx,
       );
     }
 
@@ -3526,6 +3757,45 @@ export class ToolCallSandbox {
     if (options.signal !== undefined) {
       if (options.signal.aborted) callerCancelled = true;
       else options.signal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+
+    // Delegation admission re-check and share reservation,
+    // synchronous with the budget/rate/cost reservations below:
+    // a grant revoked or expired during the approval wait, or a
+    // share consumed by a concurrent call since the gate-4 peek,
+    // denies here by name and charges nothing.
+    if (options.delegationId !== undefined) {
+      const verdict = this.delegations.check(options.delegationId, {
+        tool: name,
+        args,
+        costUnits,
+        ...(principalSupplied && principal !== undefined ? { principal } : {}),
+      });
+      if (!verdict.allowed) {
+        return this.finish(
+          startedAt,
+          name,
+          args,
+          {
+            ok: false,
+            decision: "deny",
+            truncated: false,
+            outputBytes: 0,
+            errorCode: verdict.errorCode,
+            errorMessage: verdict.message,
+          },
+          zeroCtx,
+          capabilityCtx,
+          undefined,
+          unchargedRateAudit(),
+          deniedCostCtx(),
+          { audit: verdict.audit },
+        );
+      }
+      delegationCtx = {
+        audit: this.delegations.auditFor(options.delegationId, true),
+        reservation: this.delegations.reserve(options.delegationId, costUnits),
+      };
     }
 
     // Reserve budget synchronously with the concurrency slot, before
@@ -3640,6 +3910,9 @@ export class ToolCallSandbox {
           tool: name,
           ...(sessionId !== undefined ? { sessionId } : {}),
           ...(principal !== undefined ? { principal } : {}),
+          ...(options.delegationId !== undefined
+            ? { delegationId: options.delegationId }
+            : {}),
         }),
       );
       // A handler that settles after a timeout must not surface as an
@@ -3690,6 +3963,7 @@ export class ToolCallSandbox {
             undefined,
             rateAudit,
             costCtxFor(0),
+            delegationCtx,
           );
         }
         if (err === TIMEOUT_MARKER) {
@@ -3710,6 +3984,7 @@ export class ToolCallSandbox {
             undefined,
             rateAudit,
             costCtxFor(0),
+            delegationCtx,
           );
         }
         const code = err instanceof ToolError ? err.code : "TOOL_ERROR";
@@ -3731,6 +4006,7 @@ export class ToolCallSandbox {
           undefined,
           rateAudit,
           costCtxFor(0),
+          delegationCtx,
         );
       } finally {
         if (timer !== undefined) clearTimeout(timer);
@@ -3758,6 +4034,7 @@ export class ToolCallSandbox {
           capabilityCtx,
           rateAudit,
           costCtxFor,
+          delegationCtx,
         });
       }
 
@@ -3791,11 +4068,12 @@ export class ToolCallSandbox {
             undefined,
             rateAudit,
             costCtxFor(0),
+            delegationCtx,
           );
         }
       }
 
-      // Gate 10: redact before the output cap, so byte accounting
+      // Gate 11: redact before the output cap, so byte accounting
       // and truncation operate on the text actually delivered and
       // a secret can never survive in a truncated prefix.
       let outputRedactions: RedactionSummary | undefined;
@@ -3805,7 +4083,7 @@ export class ToolCallSandbox {
         outputRedactions = scrubbed.summary;
       }
 
-      // Gate 11: quarantine untrusted output after redaction and
+      // Gate 12: quarantine untrusted output after redaction and
       // before the cap, so the envelope/placeholder bytes are what
       // byte accounting and truncation operate on. A blocked
       // verdict withholds the payload: the placeholder is the
@@ -3850,6 +4128,7 @@ export class ToolCallSandbox {
           outputRedactions,
           rateAudit,
           costCtxFor(deliveredBytes),
+          delegationCtx,
         );
       }
 
@@ -3870,12 +4149,14 @@ export class ToolCallSandbox {
         outputRedactions,
         rateAudit,
         costCtxFor(deliveredBytes),
+        delegationCtx,
       );
     } finally {
       // Safety net for unexpected throws: never leak a byte
       // reservation or a cost reservation.
       settleBytes(0);
       this.accountant.release(costReservation);
+      this.delegations.settle(delegationCtx?.reservation);
       this.active -= 1;
       options.signal?.removeEventListener("abort", onCallerAbort);
     }
@@ -3922,6 +4203,7 @@ export class ToolCallSandbox {
     capabilityCtx?: { capabilities: ToolCapability[]; approval?: ApprovalAudit } | undefined;
     rateAudit?: RateLimitAudit | undefined;
     costCtxFor: (deliveredBytes: number) => CostFinishCtx | undefined;
+    delegationCtx?: DelegationFinishCtx | undefined;
   }): Promise<ExecutionResult> {
     const iterator = ctx.iterable[Symbol.asyncIterator]();
     const strict = this.redactionModeFor(ctx.name) === "strict";
@@ -3997,6 +4279,7 @@ export class ToolCallSandbox {
         redactions,
         ctx.rateAudit,
         ctx.costCtxFor(finalBytes),
+        ctx.delegationCtx,
       );
     };
     // Race one awaitable step against the deadline and caller

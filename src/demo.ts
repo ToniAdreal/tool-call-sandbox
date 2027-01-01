@@ -438,6 +438,81 @@ async function main(): Promise<void> {
       ` principal=${spend.byPrincipal[0]?.principal}:${spend.byPrincipal[0]?.amountMicroUnits}`,
   );
 
+  console.log("\nSubagent delegation (narrowed authority, revocation cascades):");
+  const delegating = new ToolCallSandbox();
+  delegating.register({
+    name: "search_docs",
+    description: "Search the docs.",
+    capabilities: ["read"],
+    inputSchema: {
+      type: "object",
+      required: ["q", "limit"],
+      additionalProperties: false,
+      properties: { q: { type: "string" }, limit: { type: "integer", minimum: 0 } },
+    },
+    handler: (args) => `results for ${String(args["q"])} (limit ${String(args["limit"])})`,
+  });
+  delegating.register({
+    name: "delete_record",
+    description: "Delete a record.",
+    capabilities: ["destructive"],
+    inputSchema: {
+      type: "object",
+      required: ["q"],
+      additionalProperties: false,
+      properties: { q: { type: "string" } },
+    },
+    handler: () => "deleted",
+  });
+  const parentGrant = delegating.createDelegationRoot({
+    principal: "parent-agent",
+    tools: ["search_docs", "delete_record"],
+    argConstraints: { search_docs: { limit: { kind: "max", value: 10 } } },
+    budget: { maxCalls: 10 },
+    ttlMs: 60_000,
+    maxDepth: 2,
+  });
+  const childGrant = delegating.delegate(parentGrant.id, {
+    principal: "research-subagent",
+    tools: ["search_docs"],
+    argConstraints: { search_docs: { limit: { kind: "max", value: 5 } } },
+    budget: { maxCalls: 2 },
+  });
+  console.log(
+    `  parent ${parentGrant.id} -> child ${childGrant.id} tools=${childGrant.tools.join(",")} maxCalls=${childGrant.budget.maxCalls}`,
+  );
+  for (const attempt of [
+    { q: "sandbox", limit: 5 },
+    { q: "sandbox", limit: 50 },
+  ]) {
+    const result = await delegating.execute("search_docs", attempt, {
+      delegationId: childGrant.id,
+    });
+    console.log(
+      `#${result.auditSeq} search_docs limit=${attempt.limit} -> ${result.decision}` +
+        (result.ok
+          ? ` ${JSON.stringify(result.output)} | remainingCalls=${result.delegation?.remainingCalls}`
+          : ` ${result.errorCode}: ${result.errorMessage}`),
+    );
+  }
+  const scope = await delegating.execute(
+    "delete_record",
+    { q: "rec-1" },
+    { delegationId: childGrant.id },
+  );
+  console.log(
+    `#${scope.auditSeq} delete_record -> ${scope.decision} ${scope.errorCode}: ${scope.errorMessage}`,
+  );
+  delegating.revokeDelegation(parentGrant.id, "task done");
+  const revoked = await delegating.execute(
+    "search_docs",
+    { q: "sandbox", limit: 1 },
+    { delegationId: childGrant.id },
+  );
+  console.log(
+    `#${revoked.auditSeq} search_docs after revoke -> ${revoked.decision} ${revoked.errorCode}: ${revoked.errorMessage}`,
+  );
+
   console.log("\nRecord-replay cassette (deterministic eval fixture):");
   const evalSandbox = new ToolCallSandbox();
   evalSandbox.register(createCalculatorTool());
