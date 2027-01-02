@@ -176,6 +176,20 @@ export {
   type QuarantineVerdict,
 } from "./quarantine.js";
 export {
+  guardPiiEgress,
+  maskPiiText,
+  normalizePiiEgress,
+  scanPiiText,
+  type NormalizedPiiEgressPolicy,
+  type PiiCategory,
+  type PiiEgressMode,
+  type PiiEgressPolicy,
+  type PiiEgressSummary,
+  type PiiFinding,
+  type PiiGuardResult,
+  type PiiVerdict,
+} from "./pii.js";
+export {
   DelegationRegistry,
   DEFAULT_DELEGATION_MAX_DEPTH,
   MAX_DELEGATION_DEPTH,

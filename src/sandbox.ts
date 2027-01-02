@@ -54,6 +54,15 @@ import {
   type QuarantineSummary,
 } from "./quarantine.js";
 import {
+  copyPiiSummary,
+  emptyPiiSummary,
+  guardPiiEgress,
+  normalizePiiEgress,
+  type NormalizedPiiEgressPolicy,
+  type PiiEgressPolicy,
+  type PiiEgressSummary,
+} from "./pii.js";
+import {
   CostAccountant,
   normalizeCostBudget,
   normalizeToolPrice,
@@ -131,6 +140,15 @@ export type {
 } from "./quarantine.js";
 
 export type {
+  NormalizedPiiEgressPolicy,
+  PiiCategory,
+  PiiEgressMode,
+  PiiEgressPolicy,
+  PiiEgressSummary,
+  PiiFinding,
+  PiiVerdict,
+} from "./pii.js";
+export type {
   CostAudit,
   CostBudgetPolicy,
   CostBudgetWindow,
@@ -168,42 +186,49 @@ export type {
  *                   last presented definition; rug-pull drift blocks
  *                   fail-closed before validation or approval
  *   3. validation — arguments must satisfy the tool's schema
- *   4. delegation — a call carrying a `delegationId` must sit inside
+ *   4. pii egress — when a policy applies, argument strings are
+ *                   scanned for personal data (email, phone, card,
+ *                   IBAN, SSN) before anything downstream sees
+ *                   them: block denies, mask substitutes
+ *                   placeholders, audit only records. Runs before
+ *                   delegation and approval, so both judge the
+ *                   arguments the handler would actually receive
+ *   5. delegation — a call carrying a `delegationId` must sit inside
  *                   the subagent grant's narrowed authority (tool
  *                   subset, argument constraints, budget share,
  *                   expiry, depth); revoking any ancestor cascades.
  *                   Checked before approval, so an out-of-scope
  *                   subagent call never reaches an approver
- *   5. capability — declared tool capabilities (read / write / network /
+ *   6. capability — declared tool capabilities (read / write / network /
  *                   destructive) are checked against policy; destructive
  *                   calls can require human approval before execution
- *   6. rate limit — per-tool and per-principal token buckets bound
+ *   7. rate limit — per-tool and per-principal token buckets bound
  *                   call rate; tokens are charged only on admitted
  *                   calls, so earlier denials spend nothing and a
  *                   rate-limited call spends no session budget
- *   7. budget     — session quotas (calls / delivered bytes / cost units)
+ *   8. budget     — session quotas (calls / delivered bytes / cost units)
  *                   are checked and reserved before anything executes
- *   8. cost       — a priced tool's worst-case money charge is checked
+ *   9. cost       — a priced tool's worst-case money charge is checked
  *                   against the principal's per-day / per-session cost
  *                   budget; admitted charges land in the spend ledger
- *   9. concurrency — a hard cap on simultaneous executions
- *  10. timeout    — a per-call deadline, propagated via AbortSignal
- *  11. redaction  — secrets are scrubbed from output, error
+ *  10. concurrency — a hard cap on simultaneous executions
+ *  11. timeout    — a per-call deadline, propagated via AbortSignal
+ *  12. redaction  — secrets are scrubbed from output, error
  *                   messages, and audit free text (strict by
  *                   default; a tool may explicitly opt out, and
  *                   the opt-out itself is written to the audit log)
- *  12. quarantine — output from a tool declared untrusted
+ *  13. quarantine — output from a tool declared untrusted
  *                   (third-party content) is scanned for
  *                   prompt-injection shapes and wrapped, stripped,
  *                   or withheld before it reaches the model
- *  13. output cap — serialized output is truncated to a byte budget
+ *  14. output cap — serialized output is truncated to a byte budget
  *
  * Every call, allowed or not, produces an audit entry. The audit log
  * stores a SHA-256 hash of the canonicalized arguments, never the
  * argument values themselves.
  *
  * `plan()` is the dry-run counterpart: it runs the same pre-execution
- * verdicts (allowlist, manifest, validation, capability, session budget) over a
+ * verdicts (allowlist, manifest, validation, pii egress, capability, session budget) over a
  * batch without executing handlers, charging budgets, or asking the
  * approver, so a human can preview a batch before approving it.
  * Plan verdicts land in a separate, clearly marked plan audit log.
@@ -546,6 +571,17 @@ export interface ToolDefinition {
    */
   outputQuarantine?: OutputQuarantinePolicy;
   /**
+   * PII egress policy for this tool's arguments: `block`, `mask`,
+   * or `audit` personal data (email, phone, payment card, IBAN,
+   * SSN) found in argument strings, with `allow` naming categories
+   * this tool legitimately receives. Overrides the sandbox
+   * default; `false` opts this tool out of a sandbox-wide policy,
+   * recorded as mode `off` in the audit log. Normalized at
+   * registration; `listTools()` reports the effective policy.
+   * See `pii.ts`.
+   */
+  piiEgress?: PiiEgressPolicy | false;
+  /**
    * The tool author declares that re-running the handler with the
    * same arguments is safe. Required for a retry policy with
    * `maxAttempts > 1`; registration refuses retry without it.
@@ -658,6 +694,12 @@ export interface SandboxOptions {
    * quarantine (trusted output, unchanged behavior).
    */
   outputQuarantine?: OutputQuarantinePolicy;
+  /**
+   * Default PII egress policy for every tool's arguments. A tool's
+   * own `piiEgress` overrides it; `piiEgress: false` on a tool
+   * opts that tool out. Omit for no egress guard, as before.
+   */
+  piiEgress?: PiiEgressPolicy;
   /** Injectable backoff sleep for deterministic tests. */
   sleep?: (ms: number) => Promise<void>;
   /** Injectable randomness in [0, 1] for retry jitter. */
@@ -749,6 +791,8 @@ export interface AuditEntry {
   redactions: RedactionSummary;
   /** Quarantine verdict and counts, present when a policy applies. */
   quarantine?: QuarantineSummary;
+  /** PII egress verdict, paths, and counts; never the values. */
+  pii?: PiiEgressSummary;
   /** Attempt record, present when the tool declares resilience. */
   resilience?: ResilienceAudit;
   /** Streaming accounting, present when the handler streamed. */
@@ -795,6 +839,13 @@ export interface ExecutionResult {
    * `OUTPUT_QUARANTINED` and deliver only a placeholder.
    */
   quarantine?: QuarantineSummary;
+  /**
+   * PII egress accounting, present when a policy applies to the
+   * tool. `blocked` verdicts deny with `PII_EGRESS_BLOCKED`
+   * before delegation, approval, or execution; `masked` means
+   * the handler received placeholder-substituted arguments.
+   */
+  pii?: PiiEgressSummary;
   /**
    * Retry/circuit summary, present when the tool declares
    * resilience. `auditSeq` names the final attempt's audit entry;
@@ -922,6 +973,8 @@ export interface PlanEntry {
    * touched by planning.
    */
   cost?: CostAudit;
+  /** PII egress preview, present when a policy applies. */
+  pii?: PiiEgressSummary;
 }
 
 export interface PlanResult {
@@ -976,6 +1029,8 @@ export interface PlanAuditEntry {
   rateLimit?: RateLimitAudit;
   /** Simulated cost accounting, present when the tool declares a price. */
   cost?: CostAudit;
+  /** PII egress preview, present when a policy applies. */
+  pii?: PiiEgressSummary;
 }
 
 export class ToolError extends Error {
@@ -1425,6 +1480,7 @@ export class ToolCallSandbox {
   private readonly approvalTimeoutMs: number;
   private readonly redactionMode: RedactionMode;
   private readonly outputQuarantinePolicy: NormalizedOutputQuarantinePolicy | undefined;
+  private readonly piiEgressPolicy: NormalizedPiiEgressPolicy | undefined;
   private readonly breakers = new Map<string, CircuitBreaker>();
   private readonly rateLimitPolicy: NormalizedSandboxRateLimitPolicy | undefined;
   private readonly toolBuckets = new Map<string, TokenBucket>();
@@ -1468,6 +1524,7 @@ export class ToolCallSandbox {
       options.outputQuarantine,
       "sandbox options",
     );
+    this.piiEgressPolicy = normalizePiiEgress(options.piiEgress, "sandbox options");
     if (options.sleep !== undefined && typeof options.sleep !== "function") {
       throw new ToolError("INVALID_OPTION", "sleep must be a function");
     }
@@ -1560,6 +1617,10 @@ export class ToolCallSandbox {
       tool.outputQuarantine,
       `tool "${tool.name}"`,
     );
+    const piiEgress =
+      tool.piiEgress === false
+        ? false
+        : normalizePiiEgress(tool.piiEgress, `tool "${tool.name}"`);
     const resilience = normalizeResilience(tool.resilience, tool.name, tool.idempotent);
     const rateLimit = normalizeToolRateLimit(tool.rateLimit, tool.name);
     const price = normalizeToolPrice(tool.price, tool.name);
@@ -1574,11 +1635,20 @@ export class ToolCallSandbox {
       ...(outputQuarantine !== undefined
         ? { outputQuarantine: outputQuarantine as unknown as OutputQuarantinePolicy }
         : {}),
+      ...(piiEgress !== undefined
+        ? {
+            piiEgress:
+              piiEgress === false
+                ? false
+                : (piiEgress as unknown as PiiEgressPolicy),
+          }
+        : {}),
       ...(resilience !== undefined ? { resilience } : {}),
       ...(rateLimit !== undefined ? { rateLimit } : {}),
       ...(price !== undefined ? { price: price as unknown as ToolPrice } : {}),
     };
     if (outputQuarantine === undefined) delete stored.outputQuarantine;
+    if (piiEgress === undefined) delete stored.piiEgress;
     if (resilience === undefined) delete stored.resilience;
     if (rateLimit === undefined) delete stored.rateLimit;
     if (price === undefined) delete stored.price;
@@ -1975,6 +2045,8 @@ export class ToolCallSandbox {
     redaction: RedactionMode;
     /** Effective output-quarantine policy, or null when none applies. */
     outputQuarantine: NormalizedOutputQuarantinePolicy | null;
+    /** Effective PII egress policy, "off" for an explicit opt-out, or null. */
+    piiEgress: NormalizedPiiEgressPolicy | "off" | null;
     idempotent: boolean;
     resilience?: NormalizedResiliencePolicy;
     /** Effective per-tool rate-limit policy, or null when unlimited. */
@@ -1996,6 +2068,12 @@ export class ToolCallSandbox {
         outputQuarantine: (() => {
           const policy = this.quarantinePolicyFor(name);
           return policy === undefined ? null : { ...policy };
+        })(),
+        piiEgress: (() => {
+          const policy = this.piiPolicyFor(name);
+          if (policy === undefined) return null;
+          if (policy === "off") return "off" as const;
+          return { mode: policy.mode, allow: [...policy.allow] };
         })(),
         idempotent: idempotent === true,
         manifestFingerprint: (this.manifests.get(name) as ManifestState).pinnedFingerprint,
@@ -2384,6 +2462,25 @@ export class ToolCallSandbox {
     );
   }
 
+  /**
+   * Effective PII egress policy for a call: the tool's normalized
+   * declaration wins over the sandbox default. `"off"` is an
+   * explicit per-tool opt-out of a sandbox-wide policy (recorded
+   * in the audit log); `undefined` means no guard applies.
+   */
+  private piiPolicyFor(
+    tool: string,
+  ): NormalizedPiiEgressPolicy | "off" | undefined {
+    const declared = this.tools.get(tool)?.piiEgress;
+    if (declared === false) {
+      return this.piiEgressPolicy === undefined ? undefined : "off";
+    }
+    return (
+      (declared as NormalizedPiiEgressPolicy | undefined) ??
+      this.piiEgressPolicy
+    );
+  }
+
   private finish(
     startedAt: number,
     tool: string,
@@ -2566,6 +2663,7 @@ export class ToolCallSandbox {
             },
           }
         : {}),
+      ...(partial.pii !== undefined ? { pii: copyPiiSummary(partial.pii) } : {}),
       ...(partial.stream !== undefined ? { stream: { ...partial.stream } } : {}),
       ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
       ...(cleanRateLimit !== undefined ? { rateLimit: { ...cleanRateLimit } } : {}),
@@ -2636,6 +2734,7 @@ export class ToolCallSandbox {
             },
           }
         : {}),
+      ...(partial.pii !== undefined ? { pii: copyPiiSummary(partial.pii) } : {}),
       ...(partial.stream !== undefined ? { stream: { ...partial.stream } } : {}),
       tool,
       durationMs,
@@ -2892,6 +2991,9 @@ export class ToolCallSandbox {
     // the rate-limit fallback. A supplied-but-malformed principal is
     // remembered and denied at the rate gate, never silently
     // replaced by the fallback.
+    // PII egress accounting for this call, set at gate 4 and
+    // attached to every later verdict's partial.
+    let piiSummary: PiiEgressSummary | undefined;
     const principalSupplied = options.principal !== undefined;
     let principal = principalSupplied
       ? normalizePrincipal(options.principal)
@@ -2909,6 +3011,7 @@ export class ToolCallSandbox {
           decision: "deny",
           truncated: false,
           outputBytes: 0,
+          ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
           errorCode: "TOOL_NOT_ALLOWED",
           errorMessage: `tool "${name}" is not registered`,
         },
@@ -2935,6 +3038,7 @@ export class ToolCallSandbox {
           decision: "deny",
           truncated: false,
           outputBytes: 0,
+          ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
           errorCode: "TOOL_MANIFEST_DRIFT",
           errorMessage:
             `tool "${name}" manifest drift detected ` +
@@ -2960,6 +3064,7 @@ export class ToolCallSandbox {
           decision: "deny",
           truncated: false,
           outputBytes: 0,
+          ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
           errorCode: "INVALID_ARGUMENTS",
           errorMessage: `arguments failed validation (${issues.length} issue${issues.length === 1 ? "" : "s"})`,
           validationIssues: issues,
@@ -2981,6 +3086,7 @@ export class ToolCallSandbox {
           decision: "error",
           truncated: false,
           outputBytes: 0,
+          ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
           errorCode: "CANCELLED",
           errorMessage: `tool "${name}" was cancelled by the caller before execution`,
         },
@@ -2988,7 +3094,51 @@ export class ToolCallSandbox {
       );
     }
 
-    // Gate 4: subagent delegation. A call carrying a delegationId
+    // Gate 4: PII egress. When a policy applies, argument strings
+    // are scanned for personal data before delegation, approval,
+    // rate limiting, and execution, so every downstream judge —
+    // and the handler — sees the same arguments. Block denies
+    // here and spends nothing; mask substitutes placeholders in a
+    // clone (the caller's object is never mutated, and the audit
+    // hash covers the masked arguments actually sent); audit
+    // records and passes through. An explicit per-tool opt-out of
+    // a sandbox-wide policy is recorded as mode "off".
+    const piiPolicy = this.piiPolicyFor(name);
+    if (piiPolicy === "off") {
+      piiSummary = emptyPiiSummary("off");
+    } else if (piiPolicy !== undefined) {
+      const guard = guardPiiEgress(args, piiPolicy);
+      piiSummary = guard.summary;
+      if (guard.blocked) {
+        const where = guard.summary.findings
+          .filter((finding) => !finding.allowed)
+          .slice(0, 5)
+          .map((finding) => `${finding.category} at ${finding.path}`)
+          .join(", ");
+        return this.finish(
+          startedAt,
+          name,
+          args,
+          {
+            ok: false,
+            decision: "deny",
+            truncated: false,
+            outputBytes: 0,
+            ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
+            errorCode: "PII_EGRESS_BLOCKED",
+            errorMessage:
+              `tool "${name}" arguments carry ${guard.summary.total} ` +
+              `PII finding${guard.summary.total === 1 ? "" : "s"}` +
+              (where.length > 0 ? ` (${where})` : "") +
+              `; blocked by the PII egress policy before execution`,
+          },
+          zeroCtx,
+        );
+      }
+      args = guard.args;
+    }
+
+    // Gate 5: subagent delegation. A call carrying a delegationId
     // must sit inside the grant's narrowed authority (tool subset,
     // argument constraints, budget share, expiry, unrevoked
     // chain, matching principal). Checked after validation (the
@@ -3022,6 +3172,7 @@ export class ToolCallSandbox {
             decision: "deny",
             truncated: false,
             outputBytes: 0,
+            ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
             errorCode: verdict.errorCode,
             errorMessage: verdict.message,
           },
@@ -3038,7 +3189,7 @@ export class ToolCallSandbox {
       }
     }
 
-    // Gate 5: capability policy and human approval. Runs after
+    // Gate 6: capability policy and human approval. Runs after
     // validation (the approver only sees well-formed calls) and
     // before budget reservation and the concurrency slot, so a
     // denied or unapproved call charges nothing and holds no slot
@@ -3070,6 +3221,7 @@ export class ToolCallSandbox {
               decision: "deny",
               truncated: false,
               outputBytes: 0,
+              ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
               errorCode,
               errorMessage,
             },
@@ -3387,7 +3539,7 @@ export class ToolCallSandbox {
       }
     }
 
-    // Gate 6: rate limit. Peeked here — after manifest, validation,
+    // Gate 7: rate limit. Peeked here — after manifest, validation,
     // and approval, so drift and approval denials spend no tokens —
     // but charged only at the reservation point below, in the same
     // synchronous step as the budget and concurrency slot. Budget
@@ -3410,6 +3562,7 @@ export class ToolCallSandbox {
           decision: "deny",
           truncated: false,
           outputBytes: 0,
+          ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
           errorCode: "INVALID_PRINCIPAL",
           errorMessage:
             "principal must be a non-empty string of at most 256 characters without control characters",
@@ -3432,6 +3585,7 @@ export class ToolCallSandbox {
           decision: "deny",
           truncated: false,
           outputBytes: 0,
+          ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
           errorCode: "PRINCIPAL_REQUIRED",
           errorMessage: `tool "${name}" is rate limited per principal; supply a principal (or run in a session) so the call can be attributed`,
         },
@@ -3478,6 +3632,7 @@ export class ToolCallSandbox {
           decision: "deny",
           truncated: false,
           outputBytes: 0,
+          ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
           errorCode: "RATE_LIMITED",
           errorMessage:
             limitedBy === "tool"
@@ -3504,7 +3659,7 @@ export class ToolCallSandbox {
       );
     }
 
-    // Gate 7: session budget. Checked before execution, never after:
+    // Gate 8: session budget. Checked before execution, never after:
     // an over-budget call is denied by dimension and its handler does
     // not run. Calls and cost are known up front; bytes are enforced
     // against settled plus reserved bytes, with the reservation below
@@ -3519,6 +3674,7 @@ export class ToolCallSandbox {
           decision: "deny",
           truncated: false,
           outputBytes: 0,
+          ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
           errorCode: "SESSION_NOT_FOUND",
           errorMessage: `session "${sessionId}" is not open`,
         },
@@ -3565,6 +3721,7 @@ export class ToolCallSandbox {
             decision: "deny",
             truncated: false,
             outputBytes: 0,
+            ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
             errorCode: "BUDGET_EXHAUSTED",
             errorMessage: exhaustedMessage,
           },
@@ -3589,7 +3746,7 @@ export class ToolCallSandbox {
       }
     }
 
-    // Gate 8: cost budget. A priced tool's worst-case money
+    // Gate 9: cost budget. A priced tool's worst-case money
     // charge (per-byte prices at the full effective output cap,
     // tightened to the session's remaining byte allowance) is
     // checked against the principal's per-day, then per-session,
@@ -3661,6 +3818,7 @@ export class ToolCallSandbox {
           decision: "deny",
           truncated: false,
           outputBytes: 0,
+          ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
           errorCode: "PRINCIPAL_REQUIRED",
           errorMessage: `tool "${name}" is priced and cost budgeted per principal; supply a principal (or run in a session) so the charge can be attributed`,
         },
@@ -3706,6 +3864,7 @@ export class ToolCallSandbox {
             decision: "deny",
             truncated: false,
             outputBytes: 0,
+            ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
             errorCode: "COST_BUDGET_EXHAUSTED",
             errorMessage:
               exhaustedWindow === "day"
@@ -3722,7 +3881,7 @@ export class ToolCallSandbox {
       }
     }
 
-    // Gate 9: concurrency cap. Excess calls are denied, not queued,
+    // Gate 10: concurrency cap. Excess calls are denied, not queued,
     // so a burst cannot build up unbounded pending work.
     if (this.active >= this.maxConcurrent) {
       return this.finish(
@@ -3734,6 +3893,7 @@ export class ToolCallSandbox {
           decision: "deny",
           truncated: false,
           outputBytes: 0,
+          ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
           errorCode: "CONCURRENCY_LIMIT",
           errorMessage: `concurrency limit of ${this.maxConcurrent} reached`,
         },
@@ -3781,6 +3941,7 @@ export class ToolCallSandbox {
             decision: "deny",
             truncated: false,
             outputBytes: 0,
+            ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
             errorCode: verdict.errorCode,
             errorMessage: verdict.message,
           },
@@ -3955,6 +4116,7 @@ export class ToolCallSandbox {
               decision: "error",
               truncated: false,
               outputBytes: 0,
+              ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
               errorCode: "CANCELLED",
               errorMessage: `tool "${name}" was cancelled by the caller`,
             },
@@ -3976,6 +4138,7 @@ export class ToolCallSandbox {
               decision: "timeout",
               truncated: false,
               outputBytes: 0,
+              ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
               errorCode: "TIMEOUT",
               errorMessage: `tool "${name}" exceeded its ${timeoutMs}ms timeout`,
             },
@@ -3998,6 +4161,7 @@ export class ToolCallSandbox {
             decision: "error",
             truncated: false,
             outputBytes: 0,
+            ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
             errorCode: code,
             errorMessage: message,
           },
@@ -4029,6 +4193,7 @@ export class ToolCallSandbox {
           isCallerCancelled: () => callerCancelled,
           onChunk: options.onChunk,
           quarantinePolicy: this.quarantinePolicyFor(name),
+          piiSummary,
           settleBytes,
           executedCtx,
           capabilityCtx,
@@ -4060,6 +4225,7 @@ export class ToolCallSandbox {
               decision: "error",
               truncated: false,
               outputBytes: 0,
+              ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
               errorCode: "OUTPUT_NOT_SERIALIZABLE",
               errorMessage: `tool "${name}" returned output that is not JSON-serializable`,
             },
@@ -4073,7 +4239,7 @@ export class ToolCallSandbox {
         }
       }
 
-      // Gate 11: redact before the output cap, so byte accounting
+      // Gate 12: redact before the output cap, so byte accounting
       // and truncation operate on the text actually delivered and
       // a secret can never survive in a truncated prefix.
       let outputRedactions: RedactionSummary | undefined;
@@ -4083,7 +4249,7 @@ export class ToolCallSandbox {
         outputRedactions = scrubbed.summary;
       }
 
-      // Gate 12: quarantine untrusted output after redaction and
+      // Gate 13: quarantine untrusted output after redaction and
       // before the cap, so the envelope/placeholder bytes are what
       // byte accounting and truncation operate on. A blocked
       // verdict withholds the payload: the placeholder is the
@@ -4119,6 +4285,7 @@ export class ToolCallSandbox {
             output,
             truncated,
             outputBytes,
+            ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
             errorCode: "OUTPUT_QUARANTINED",
             errorMessage: `tool "${name}" output quarantined: ${quarantine.total} injection finding${quarantine.total === 1 ? "" : "s"} at or above ${quarantinePolicy?.blockOn ?? "high"} severity; payload withheld`,
             quarantine,
@@ -4142,6 +4309,7 @@ export class ToolCallSandbox {
           output,
           truncated,
           outputBytes,
+          ...(piiSummary !== undefined ? { pii: piiSummary } : {}),
           ...(quarantine !== undefined ? { quarantine } : {}),
         },
         executedCtx(deliveredBytes),
@@ -4192,6 +4360,7 @@ export class ToolCallSandbox {
     isCallerCancelled: () => boolean;
     onChunk?: ((chunk: StreamChunk) => void | Promise<void>) | undefined;
     quarantinePolicy?: NormalizedOutputQuarantinePolicy | undefined;
+    piiSummary?: PiiEgressSummary | undefined;
     settleBytes: (deliveredBytes: number) => void;
     executedCtx: (deliveredBytes: number) =>
       | {
@@ -4267,6 +4436,7 @@ export class ToolCallSandbox {
           output,
           outputBytes: finalBytes,
           ...(quarantine !== undefined ? { quarantine } : {}),
+          ...(ctx.piiSummary !== undefined ? { pii: ctx.piiSummary } : {}),
           stream: {
             sourceChunks,
             deliveredChunks: finalChunks,
@@ -4707,6 +4877,7 @@ export class ToolCallSandbox {
       let manifest: ManifestAudit | undefined;
       let rateLimit: RateLimitAudit | undefined;
       let cost: CostAudit | undefined;
+      let pii: PiiEgressSummary | undefined;
 
       const tool = malformed ? undefined : this.tools.get(toolName);
       if (malformed) {
@@ -4748,6 +4919,16 @@ export class ToolCallSandbox {
           // flight) denies exactly as execution would fail fast,
           // before capability/approval and budget. Retry estimates
           // stay per-attempt; the reason names the attempt ceiling.
+          // PII egress preview: same scan execution runs at
+          // gate 4. Block mode denies the plan entry; mask/audit
+          // only attach the summary (planning never rewrites the
+          // caller's arguments).
+          const piiPolicy = this.piiPolicyFor(toolName);
+          if (piiPolicy === "off") {
+            pii = emptyPiiSummary("off");
+          } else if (piiPolicy !== undefined) {
+            pii = guardPiiEgress(args, piiPolicy).summary;
+          }
           const breaker = this.breakers.get(toolName);
           circuit = breaker?.snapshot();
           const claim = breaker?.peek();
@@ -4757,6 +4938,12 @@ export class ToolCallSandbox {
             reason = claim.probeInFlight
               ? `circuit breaker for tool "${toolName}" is half-open and its probe call is already in flight`
               : `circuit breaker for tool "${toolName}" is open; retry after ${claim.retryAfterMs ?? 0}ms`;
+          } else if (pii?.verdict === "blocked") {
+            errorCode = "PII_EGRESS_BLOCKED";
+            reason =
+              `tool "${toolName}" arguments carry ${pii.total} ` +
+              `PII finding${pii.total === 1 ? "" : "s"}; ` +
+              `blocked by the PII egress policy before execution`;
           } else if (action === "deny") {
             errorCode = "CAPABILITY_DENIED";
             reason = `tool "${toolName}" (${(tool.capabilities ?? ["destructive"]).join(", ")}) is denied by capability policy`;
@@ -5107,6 +5294,7 @@ export class ToolCallSandbox {
         ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
         ...(rateLimit !== undefined ? { rateLimit: { ...rateLimit } } : {}),
         ...(cost !== undefined ? { cost: { ...cost } } : {}),
+        ...(pii !== undefined ? { pii: copyPiiSummary(pii) } : {}),
       };
       this.planAudit.push(auditEntry);
       while (this.planAudit.length > this.auditCapacity) this.planAudit.shift();
@@ -5132,6 +5320,7 @@ export class ToolCallSandbox {
         ...(manifest !== undefined ? { manifest: copyManifestAudit(manifest) } : {}),
         ...(rateLimit !== undefined ? { rateLimit: { ...rateLimit } } : {}),
         ...(cost !== undefined ? { cost: { ...cost } } : {}),
+        ...(pii !== undefined ? { pii: copyPiiSummary(pii) } : {}),
       };
     });
 
